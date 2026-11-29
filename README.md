@@ -5,6 +5,23 @@
 
 ---
 
+## 🖼️ 界面预览
+
+> 基于 Tauri v2 + Rust 核心引擎与 Material Design 3 风格打造，支持深色 / 浅色双主题切换与系统托盘常驻。
+>
+> 以下截图取自真实的桌面端界面源码（`ui/`），由演示数据驱动：设备名、局域网 IP、
+> `C:\Users\Demo` 路径、配对码与速率数字均为**虚构内容**，不含任何真实公司或身份信息。
+
+![飞梭桌面端主界面（深色模式 · 实时传输）](docs/screenshots/desktop-send-dark.png)
+
+| 双栏文件穿梭（浏览对端目录、双向发送/取回） | 传输记录（发件/收件区分、链路速率与文件定位） |
+| :---: | :---: |
+| ![双栏文件穿梭](docs/screenshots/desktop-shuttle-dark.png) | ![传输记录](docs/screenshots/desktop-history-dark.png) |
+| **6 位配对码安全互信（一次性 PIN + Ed25519）** | **浅色日间主题（双套高对比度主题一键切换）** |
+| ![设备配对](docs/screenshots/desktop-pairing-dark.png) | ![浅色日间主题](docs/screenshots/desktop-send-light.png) |
+
+---
+
 ## 📖 原型演示使用说明 (`index.html`)
 
 直接在现代浏览器中双击或打开 `index.html` 即可预览完整多端交互原型。
