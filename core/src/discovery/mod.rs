@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::UdpSocket;
@@ -79,8 +79,49 @@ impl DiscoveryStats {
     }
 }
 
-/// 设备在"在线列表"中的存活时长
-const DEVICE_TTL_SECS: i64 = 20;
+/// 设备在"在线列表"中的**最小**存活时长。
+///
+/// 30 秒是为了容忍混合节奏的局域网：对端可能处于待命、每 10 秒才发一包，
+/// 而本机配置 3 秒（旧下限 20 秒 ⇒ 只能容忍 1 次丢包，设备列表会闪烁）。
+const DEVICE_TTL_SECS: i64 = 30;
+
+/// 按信标间隔推导在线 TTL。
+///
+/// 旧实现 TTL 固定 20 秒、信标固定 3 秒，相当于"连丢 7 轮才判离线"。
+/// 间隔可配之后必须联动：30 秒一跳却还按 20 秒判离线，设备会被反复
+/// 误判下线。取 3 轮保险，并保留 20 秒下限（快档行为完全不变）。
+fn device_ttl_secs(interval_secs: u64) -> i64 {
+    std::cmp::max(DEVICE_TTL_SECS, (interval_secs as i64) * 3)
+}
+
+/// 待命模式下的发现间隔（秒）。
+///
+/// 待命的省电来自**释放 Wi-Fi 组播锁 + 不再发组播/广播**，而不是把频率
+/// 压到极低：间隔保持 10 秒，与默认活跃档一致，这样对端按默认 10 秒
+/// 配置算出的 30 秒 TTL 恰好有 3 轮容错，不会因为节奏不匹配而闪烁。
+pub const STANDBY_INTERVAL_SECS: u64 = 10;
+
+/// 从信任库端点字符串里取出 IP。
+///
+/// `all_endpoints()` 对老库（port=0）返回裸 `"fe80::1"`，对新库返回
+/// `"fe80::1:42101"` / `"192.168.1.2:42101"`。不能简单 `rsplit_once(':')` ——
+/// 裸 IPv6 会被截成 `"fe80:"` 解析失败，导致该对端在待命期收不到保活。
+fn parse_endpoint_ip(ep: &str) -> Option<IpAddr> {
+    let t = ep.trim();
+    if let Ok(addr) = t.parse::<SocketAddr>() {
+        return Some(addr.ip());
+    }
+    // 信任库把 IPv6 + port 拼成 "fe80::1:42101"（无方括号）。末段是
+    // 十进制端口时先剥掉，否则会被误当成 IPv6 的最后一个 hextet。
+    if let Some((head, tail)) = t.rsplit_once(':') {
+        if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(ip) = head.parse::<IpAddr>() {
+                return Some(ip);
+            }
+        }
+    }
+    t.parse::<IpAddr>().ok()
+}
 /// 主动探测时等待对端应答的时长
 const PROBE_WAIT_MILLIS: u64 = 1200;
 /// 定向广播时额外扫描的 IPv4 子网前缀长度
@@ -364,6 +405,14 @@ pub struct DiscoveryService {
     shutdown: Arc<tokio::sync::Notify>,
     /// 关闭标志。循环每轮开头检查一次, 不依赖唤醒时序。
     stopped: Arc<std::sync::atomic::AtomicBool>,
+    /// 待命模式开关。Android 宿主在 App 退到后台时置位、回前台时清位。
+    ///
+    /// 待命时广播循环跳过组播/广播/定向广播目标，只向已知端点单播；
+    /// 接收循环**照常工作**，单播 Probe 仍能收到并回 Announce。
+    standby: Arc<AtomicBool>,
+    /// 模式切换唤醒。没有它的话，待命 10 秒的 sleep 要睡满才响应回前台，
+    /// 用户体感是"回到 App 后新设备迟迟出不来"。
+    standby_changed: Arc<tokio::sync::Notify>,
     /// 后台任务的 JoinHandle。
     ///
     /// 必须持有它们才能在 stop() 里 **abort**: 只置标志的话, 三个循环
@@ -391,10 +440,35 @@ impl DiscoveryService {
                 probe_waiters: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 shutdown: Arc::new(tokio::sync::Notify::new()),
                 stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                standby: Arc::new(AtomicBool::new(false)),
+                standby_changed: Arc::new(tokio::sync::Notify::new()),
                 tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
             },
             rx,
         )
+    }
+
+    /// 切换待命模式（Android App 退到后台 / 回前台时调用）。
+    ///
+    /// 待命时只向信任库里的已知端点单播、不发组播/广播，宿主因此可以
+    /// 释放 `WifiManager.MulticastLock`、让 Wi-Fi 网卡进入深睡；
+    /// 接收循环不受影响，单播 Probe 仍能收到并回 Announce。
+    /// 广播循环每轮读这个标志，**下一轮立即生效**，无需重启引擎。
+    pub fn set_standby(&self, standby: bool) {
+        let prev = self.standby.swap(standby, Ordering::SeqCst);
+        if prev != standby {
+            info!(
+                "发现服务切换为{}模式",
+                if standby { "待命（仅已知端点单播）" } else { "活跃（全量发现）" }
+            );
+            // 唤醒正在 sleep 的广播循环。标志本身每轮都会读，所以即使
+            // 这一下 notify 丢了（循环刚好不在等待），下一轮也会生效。
+            self.standby_changed.notify_waiters();
+        }
+    }
+
+    pub fn is_standby(&self) -> bool {
+        self.standby.load(Ordering::SeqCst)
     }
 
     /// 请求停止发现服务 (广播循环 + 监听循环 + 过期清理循环)。
@@ -733,12 +807,17 @@ impl DiscoveryService {
         let b_config = self.config.clone();
         let b_shutdown = self.shutdown.clone();
         let b_stopped = self.stopped.clone();
+        let b_standby = self.standby.clone();
+        let b_standby_changed = self.standby_changed.clone();
         // 上一次打过日志的目标清单指纹（用来只打"首次 + 变化"）
         let b_last_plan = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
         // 读取收包来源统计（接收侧写、这里读），见 src_counts 的注释
         let b_src_counts = src_counts.clone();
         let broadcast_task = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(3));
+            // 刻意不用 tokio::time::interval —— 它的周期在创建时就固定了，
+            // 而发现间隔是设置项，用户改完应当立刻生效。每轮读一次配置，
+            // 用 sleep 实现"可热改的节拍"。
+            let mut first_tick = true;
             // 单播兜底的独立节拍（P1 ⑩）
             //
             // 为什么要独立于 3 秒的广播节拍：组播/广播在很多网络里根本
@@ -757,14 +836,33 @@ impl DiscoveryService {
                     info!("发现广播循环已停止");
                     break;
                 }
-                tokio::select! {
-                    // 关闭信号优先: 停止后不得再发任何信标
-                    _ = b_shutdown.notified() => {
-                        info!("发现广播循环已停止");
-                        break;
+                // 待命模式每轮读一次：Android App 退到后台后立即降为
+                // "30 秒一次、只发已知端点"，回前台下一轮就恢复全量发现。
+                let standby = b_standby.load(Ordering::SeqCst);
+                let interval_secs = if standby {
+                    STANDBY_INTERVAL_SECS
+                } else {
+                    let cfg = b_config.read().await;
+                    crate::config::effective_discovery_interval(cfg.discovery_interval_secs)
+                };
+                // tokio::time::interval 的首轮是立即触发的；sleep 不是，
+                // 这里显式保留"启动即发一次"的语义。
+                if !first_tick {
+                    tokio::select! {
+                        // 关闭信号优先: 停止后不得再发任何信标
+                        _ = b_shutdown.notified() => {
+                            info!("发现广播循环已停止");
+                            break;
+                        }
+                        // 模式切换：立刻用新节奏重来一轮, 而不是睡满旧间隔。
+                        _ = b_standby_changed.notified() => {
+                            first_tick = true;
+                            continue;
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(interval_secs)) => {}
                     }
-                    _ = interval.tick() => {}
                 }
+                first_tick = false;
                 // select 醒来后再确认一次: tick 与 stop 同时发生时
                 // 上面那个 break 可能没走到
                 if b_stopped.load(std::sync::atomic::Ordering::SeqCst) {
@@ -843,23 +941,30 @@ impl DiscoveryService {
                                 .unwrap_or_default()
                         }
                     };
-                    let plan = Self::compute_broadcast_targets(
-                        reply_port,
-                        known_ips.clone(),
-                        &allowed_subnets,
-                    );
-                    // 目标清单**只在首次或变化时**打日志：DHCP 续租会换 IP，
-                    // 而变化正是"为什么突然搜不到设备"最需要的那条线索。
-                    // 每 3 秒打一遍会把日志淹掉。
-                    let plan_key = format!(
-                        "{:?}|{:?}|{}",
-                        plan.per_iface, plan.skipped, plan.fell_back
-                    );
-                    if note_plan_if_changed(&b_last_plan, plan_key) {
-                        Self::log_broadcast_plan(&plan, reply_port);
-                    }
+                    let targets: Vec<SocketAddr> = if standby {
+                        // 待命：只给已知端点单播。组播/广播目标全部跳过，
+                        // 宿主因此可以释放 MulticastLock、让 Wi-Fi 深睡。
+                        Self::compute_standby_targets(reply_port, &known_ips)
+                    } else {
+                        let plan = Self::compute_broadcast_targets(
+                            reply_port,
+                            known_ips.clone(),
+                            &allowed_subnets,
+                        );
+                        // 目标清单**只在首次或变化时**打日志：DHCP 续租会换 IP，
+                        // 而变化正是"为什么突然搜不到设备"最需要的那条线索。
+                        // 每轮都打会把日志淹掉。
+                        let plan_key = format!(
+                            "{:?}|{:?}|{}",
+                            plan.per_iface, plan.skipped, plan.fell_back
+                        );
+                        if note_plan_if_changed(&b_last_plan, plan_key) {
+                            Self::log_broadcast_plan(&plan, reply_port, interval_secs);
+                        }
+                        plan.targets
+                    };
 
-                    for target in plan.targets {
+                    for target in targets {
                         if let Err(e) = b_socket.send_to(&bytes, target).await {
                             tracing::debug!("发现信标发送失败 {}: {}", target, e);
                         }
@@ -869,38 +974,44 @@ impl DiscoveryService {
                     //
                     // 逐个**已知端点**单独发，并把结果记进诊断：
                     // 事后能回答"是组播不通，还是我们压根没往对端发过"。
+                    // 单播兜底固定在"约 30 秒一轮"（P1 验收线）。
+                    // 不能再写死 `% 10` —— 那是 3 秒节拍下的 10 轮；
+                    // 间隔改成 10 秒后会退化成 100 秒一次，组播不通的
+                    // 网络里就真的找不到设备了。
+                    let unicast_every = std::cmp::max(1, 30 / interval_secs);
                     unicast_tick += 1;
-                    if unicast_tick % 10 == 1 {
+                    // 注意 `tick % 1 == 0`，写 `== 1` 会在 interval>=15
+                    // （unicast_every=1）时**永不触发**，端点裁剪与诊断日志
+                    // 全部消失。首轮也发一次，与旧实现（第 1 轮触发）一致。
+                    if unicast_tick == 1 || unicast_tick % unicast_every == 0 {
                         let mut sent = 0usize;
                         let mut failed = 0usize;
-                        for ep in &known_ips {
-                            if ep.starts_with("127.") {
-                                continue; // 回环已由广播目标覆盖
-                            }
-                            // 只取 IP 部分：发现端口由**本机实际绑定值**决定
-                            // （`reply_port`），端点里记的可能是对方上次
-                            // 报的端口，也可能因为对方改过端口而过期。
-                            // 用错端口的单播是收不到的 —— 而这正是
-                            // "设备明明开着却搜不到"的一类原因。
-                            let ip_only: IpAddr = match ep
-                                .rsplit_once(':')
-                                .map(|(a, _)| a)
-                                .unwrap_or(ep.as_str())
-                                .trim()
-                                .parse()
-                            {
-                                Ok(a) => a,
-                                Err(_) => {
-                                    failed += 1;
-                                    continue;
+                        // 待命模式上面已经给同一批端点单播过了，这里不再重复发。
+                        // prune 与健康摘要仍按 30 秒节拍照常跑。
+                        if !standby {
+                            for ep in &known_ips {
+                                if ep.starts_with("127.") {
+                                    continue; // 回环已由广播目标覆盖
                                 }
-                            };
-                            let target = SocketAddr::new(ip_only, reply_port);
-                            match b_socket.send_to(&bytes, target).await {
-                                Ok(_) => sent += 1,
-                                Err(e) => {
-                                    failed += 1;
-                                    tracing::debug!("单播信标失败 {}: {}", target, e);
+                                // 只取 IP 部分：发现端口由**本机实际绑定值**决定
+                                // （`reply_port`），端点里记的可能是对方上次
+                                // 报的端口，也可能因为对方改过端口而过期。
+                                // 用错端口的单播是收不到的 —— 而这正是
+                                // "设备明明开着却搜不到"的一类原因。
+                                let ip_only: IpAddr = match parse_endpoint_ip(ep) {
+                                    Some(a) => a,
+                                    None => {
+                                        failed += 1;
+                                        continue;
+                                    }
+                                };
+                                let target = SocketAddr::new(ip_only, reply_port);
+                                match b_socket.send_to(&bytes, target).await {
+                                    Ok(_) => sent += 1,
+                                    Err(e) => {
+                                        failed += 1;
+                                        tracing::debug!("单播信标失败 {}: {}", target, e);
+                                    }
                                 }
                             }
                         }
@@ -1359,6 +1470,8 @@ impl DiscoveryService {
         let p_devices = self.devices.clone();
         let p_shutdown = self.shutdown.clone();
         let p_stopped = self.stopped.clone();
+        let p_config = self.config.clone();
+        let p_standby = self.standby.clone();
         let cleanup_task = tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(5));
             loop {
@@ -1377,8 +1490,21 @@ impl DiscoveryService {
                     _ = interval.tick() => {}
                 }
                 let now = chrono::Utc::now().timestamp();
+                // TTL 必须跟着信标间隔走，否则"30 秒一跳、20 秒判离线"
+                // 会让对端在列表里反复闪烁。
+                let ttl = {
+                    let cfg = p_config.read().await;
+                    // 待命 30 秒一跳，TTL 也按 30 秒算（3 轮容错），否则
+                    // 对端名册里的本机会不停闪烁。
+                    let secs = if p_standby.load(Ordering::SeqCst) {
+                        STANDBY_INTERVAL_SECS
+                    } else {
+                        cfg.discovery_interval_secs
+                    };
+                    device_ttl_secs(secs)
+                };
                 let mut map = p_devices.write().await;
-                map.retain(|_, d| (now - d.last_seen_secs) < DEVICE_TTL_SECS);
+                map.retain(|_, d| (now - d.last_seen_secs) < ttl);
             }
         });
 
@@ -1392,11 +1518,12 @@ impl DiscoveryService {
         Ok(())
     }
 
-    /// 每 3 秒算一次目标太浪费（要问操作系统），所以只在**首次**和**变化时**打日志。
-    fn log_broadcast_plan(plan: &BroadcastPlan, disc_port: u16) {
+    /// 每轮算一次目标太浪费（要问操作系统），所以只在**首次**和**变化时**打日志。
+    fn log_broadcast_plan(plan: &BroadcastPlan, disc_port: u16, interval_secs: u64) {
         info!(
-            "[发现] 发送计划: 共 {} 个目标 / 3 秒（端口 {}）{}",
+            "[发现] 发送计划: 共 {} 个目标 / {} 秒（端口 {}）{}",
             plan.targets.len(),
+            interval_secs,
             disc_port,
             if plan.fell_back {
                 " —— **平台网卡查询失败，已退回猜掩码的旧路径**（每个网卡发 3 个）"
@@ -1428,6 +1555,29 @@ impl DiscoveryService {
                 plan.skipped.len()
             );
         }
+    }
+
+    /// 待命模式的发送目标：回环 + 信任库里的已知端点（单播）。
+    ///
+    /// 刻意不含组播 `239.255.42.100`、全局广播 `255.255.255.255`、
+    /// 各网卡定向广播 —— 那些都需要宿主持有 MulticastLock 才能被对端
+    /// 可靠收到，而待命模式的目的正是把锁释放掉。
+    fn compute_standby_targets(disc_port: u16, known_ips: &[String]) -> Vec<SocketAddr> {
+        let mut out = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), disc_port)];
+        let mut seen = std::collections::HashSet::new();
+        for ep in known_ips {
+            let Some(ip) = parse_endpoint_ip(ep) else {
+                continue;
+            };
+            // 回环已覆盖，且单播给回环没有意义
+            if matches!(ip, IpAddr::V4(v4) if v4.is_loopback()) {
+                continue;
+            }
+            if seen.insert(ip) {
+                out.push(SocketAddr::new(ip, disc_port));
+            }
+        }
+        out
     }
 
     fn compute_broadcast_targets(
@@ -1848,6 +1998,40 @@ mod tests {
     /// 非空时这三样里只留回环 —— 组播从默认路由那张网卡出去，全局广播
     /// 会被系统按网卡各发一份，两样都可能落到没配的网上。定向广播只留
     /// 与白名单有交集的网卡。
+    #[test]
+    fn standby_targets_are_unicast_only() {
+        let targets = DiscoveryService::compute_standby_targets(
+            42101,
+            &[
+                "192.168.8.9:42101".into(),
+                "100.64.0.8".into(),
+                "127.0.0.1".into(),
+                "fe80::1".into(), // 老库裸 IPv6，不能被 rsplit_once(':') 吃掉
+                "fe80::2:42101".into(),
+            ],
+        );
+        let ips: Vec<IpAddr> = targets.iter().map(|s| s.ip()).collect();
+        assert!(
+            ips.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            "待命也要留回环，同机两实例仍要能互见"
+        );
+        assert!(
+            ips.iter().any(|ip| ip.to_string() == "192.168.8.9")
+                && ips.iter().any(|ip| ip.to_string() == "100.64.0.8")
+                && ips.iter().any(|ip| ip.to_string() == "fe80::1")
+                && ips.iter().any(|ip| ip.to_string() == "fe80::2"),
+            "待命必须向已知端点单播 —— 这是对方名册里保持在线的唯一途径；\
+             裸 IPv6 端点也不能漏"
+        );
+        assert!(
+            !ips.iter().any(|ip| ip.to_string() == DISCOVERY_MULTICAST_ADDR)
+                && !ips.contains(&IpAddr::V4(Ipv4Addr::BROADCAST))
+                && !ips.contains(&IpAddr::V4(Ipv4Addr::new(127, 255, 255, 255))),
+            "待命模式绝不能包含组播/广播 —— 那正是要释放 MulticastLock 的前提"
+        );
+        assert_eq!(ips.len(), 5, "回环 1 + 已知端点 4，回环端点不重复计");
+    }
+
     #[test]
     fn allowlist_drops_multicast_and_global_broadcast() {
         let any = DiscoveryService::compute_broadcast_targets(42101, Vec::new(), &[]);

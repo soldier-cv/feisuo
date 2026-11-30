@@ -258,6 +258,19 @@ pub fn set_device_name(handle: i64, raw: &str) -> std::result::Result<(), String
     })
 }
 
+/// 切换发现服务的待命模式（Android 宿主用）。
+///
+/// 待命时只向信任库里的已知端点单播、不发组播/广播；宿主据此释放
+/// `MulticastLock` 让 Wi-Fi 深睡。接收循环不变，单播 Probe 仍会应答。
+/// 状态存在发现服务里，广播循环每轮读取，下一轮立即生效。
+pub fn set_discovery_standby(handle: i64, standby: bool) -> std::result::Result<(), String> {
+    let Some(engine) = engine_for_handle(handle) else {
+        return Err("引擎未启动".to_string());
+    };
+    engine.discovery.set_standby(standby);
+    Ok(())
+}
+
 /// 强制清空单例, 让同一进程内可以反复测启动/停止。
 ///
 /// **仅供集成测试使用。** 用 `#[doc(hidden)]` 而不是 `#[cfg(test)]`:
@@ -519,7 +532,8 @@ fn install_approval_forwarder(mut rx: tokio::sync::broadcast::Receiver<ApprovalR
 ///
 /// 用 `try_recv` + 短暂 sleep 轮询, **不跨 await 持锁**:
 /// `mpsc::Receiver` 不能 Clone, 也没法在 Mutex guard 里 await。
-/// 50ms 的轮询间隔对"最多等 60 秒"的审批来说完全够用。
+/// 200ms 的轮询间隔对"最多等 60 秒"的审批完全够用；旧值 50ms 让
+/// Android 审批监听线程每 2 秒醒来 40 次，待命期是一笔持续的 CPU 唤醒开销。
 pub fn next_approval(timeout_ms: u64) -> Option<String> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
     loop {
@@ -537,7 +551,7 @@ pub fn next_approval(timeout_ms: u64) -> Option<String> {
         if std::time::Instant::now() >= deadline {
             return None;
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::thread::sleep(std::time::Duration::from_millis(200));
     }
 }
 

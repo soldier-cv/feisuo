@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use feisuo_core::storage::PathManager;
 use feisuo_core::{
     DiscoveredDevice, FeisuoEngine, FeisuoError, RemoteFileEntry, TrustedDevice,
@@ -43,6 +43,8 @@ pub struct LocalDeviceInfo {
     pub allowed_peer_subnets: Vec<String>,
     /// 最大并发传输任务数
     pub max_concurrent_transfers: u32,
+    /// 发现信标间隔（秒）。越大越省电，发现延迟也越大。
+    pub discovery_interval_secs: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -176,6 +178,7 @@ pub async fn get_local_info(state: State<'_, AppState>) -> Result<LocalDeviceInf
         auto_check_update: cfg.auto_check_update,
         allowed_peer_subnets: cfg.allowed_peer_subnets.clone(),
         max_concurrent_transfers: cfg.max_concurrent_transfers,
+        discovery_interval_secs: cfg.discovery_interval_secs,
     })
 }
 
@@ -725,6 +728,24 @@ pub fn toggle_maximize_window(window: tauri::WebviewWindow) {
     } else {
         let _ = window.maximize();
     }
+}
+
+/// 把隐藏在托盘的主窗口唤回前台（不代替用户做任何决定）。
+///
+/// 关窗后 WebView 会被系统节流甚至暂停，审批弹窗、传输完成/失败、引擎启动
+/// 失败这三类事件若只发到隐藏窗口，用户完全看不到 —— 传输会静默等满审批
+/// 超时被拒，或文件早已收到却毫无提示。这些事件由前端调用本命令主动唤窗。
+#[tauri::command]
+pub fn ensure_window_visible(window: tauri::WebviewWindow) {
+    // Windows 上最小化的窗口 is_visible() 仍返回 true —— 只判它会直接
+    // early-return，审批弹窗/传输结果照样看不见。必须把最小化也算进去。
+    if window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false) {
+        return;
+    }
+    tracing::info!("主窗口处于隐藏或最小化状态，主动唤出");
+    // 复用托盘的唤窗序列（show + unminimize + focus + 前台兜底），
+    // 两条路径行为必须一致，否则"托盘能唤回、事件唤不回"。
+    crate::tray::show_main(&window.app_handle());
 }
 
 /// 引擎的**真实**健康状态。
@@ -1647,6 +1668,11 @@ pub async fn update_app_config(
     }
     if let Some(mct) = patch.get("max_concurrent_transfers").and_then(|v| v.as_u64()) {
         next.max_concurrent_transfers = mct.clamp(1, 10) as u32;
+    }
+    if let Some(secs) = patch.get("discovery_interval_secs").and_then(|v| v.as_u64()) {
+        // 与 core 的读取路径用同一个收敛函数，避免两处边界写不一致
+        // （设置页写 2 秒、core 读成 3 秒，界面与实际对不上）。
+        next.discovery_interval_secs = feisuo_core::config::effective_discovery_interval(secs);
     }
     if let Some(dir) = patch.get("receive_dir").and_then(|v| v.as_str()) {
         let candidate = PathBuf::from(dir.trim());

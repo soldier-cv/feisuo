@@ -16,6 +16,23 @@ fn default_transfer_bind() -> String { "0.0.0.0".to_string() }
 fn default_approval_timeout() -> u64 { 60 }
 fn default_auto_check_update() -> bool { true }
 fn default_max_concurrent_transfers() -> u32 { 3 }
+/// 发现信标默认间隔（秒）。
+///
+/// 原实现硬编码 3 秒，对局域网工具过于激进：虚拟网卡多的机器每个周期能发
+/// 80+ 包，对端跟着做同样次数的 Ed25519 验签与 SQLite 写入，Wi-Fi 与 CPU
+/// 都睡不下去。默认放到 10 秒（发现延迟仍远低于设计允许的 30 秒），需要
+/// 更快发现的用户可在设置页调回 3 秒。
+fn default_discovery_interval() -> u64 { 10 }
+
+/// 发现间隔允许范围（秒）。下限 3 秒保留"快速发现"档，上限 30 秒对齐
+/// 设计文档里"最坏发现延迟 30 秒"的验收线。
+pub const DISCOVERY_INTERVAL_MIN_SECS: u64 = 3;
+pub const DISCOVERY_INTERVAL_MAX_SECS: u64 = 30;
+
+/// 把配置里的发现间隔收敛到合法范围（配置可被手工编辑，不能信原值）。
+pub fn effective_discovery_interval(configured: u64) -> u64 {
+    configured.clamp(DISCOVERY_INTERVAL_MIN_SECS, DISCOVERY_INTERVAL_MAX_SECS)
+}
 
 /// 「同类操作短期授权」的默认秒数（§2.3.1）：5 分钟。
 fn default_session_grant_ttl() -> u64 { SESSION_GRANT_DEFAULT_SECS }
@@ -126,6 +143,12 @@ pub struct AppConfig {
     /// 最大并发传输任务数，默认 3，取值范围 1..=10
     #[serde(default = "default_max_concurrent_transfers")]
     pub max_concurrent_transfers: u32,
+    /// 发现信标发送间隔（秒）。越大越省电，发现延迟也越大。
+    ///
+    /// 单播兜底与设备在线 TTL 都按这个值联动，避免出现"信标 30 秒一次、
+    /// 20 秒就把设备判离线"这种自相矛盾的配置。
+    #[serde(default = "default_discovery_interval")]
+    pub discovery_interval_secs: u64,
     /// 最近一次**检查更新跑完**的时刻（RFC3339 UTC；空 = 从未检查过）。
     ///
     /// 为什么必须落盘而不是只放内存：飞梭是托盘常驻应用，用户可能几周不
@@ -156,6 +179,7 @@ impl Default for AppConfig {
             theme: "dark".to_string(),
             auto_check_update: default_auto_check_update(),
             max_concurrent_transfers: default_max_concurrent_transfers(),
+            discovery_interval_secs: default_discovery_interval(),
             approval_timeout_secs: default_approval_timeout(),
             session_grant_ttl_secs: default_session_grant_ttl(),
             // 空 = 不限制来源网段。见 `allowed_peer_subnets` 的注释：
@@ -234,6 +258,17 @@ impl AppConfig {
                         }
                         if !matches!(cfg.log_level.as_str(), "INFO" | "DEBUG" | "WARN" | "ERROR") {
                             cfg.log_level = default_log_level();
+                        }
+                        // 发现间隔越界时收敛。0 不是"关闭发现"——历史配置里
+                        // 根本没这个字段，0 只可能来自手工误改，按 3 秒处理。
+                        let effective = effective_discovery_interval(cfg.discovery_interval_secs);
+                        if effective != cfg.discovery_interval_secs {
+                            tracing::warn!(
+                                "发现间隔 {} 秒越界, 已收敛到 {} 秒",
+                                cfg.discovery_interval_secs,
+                                effective
+                            );
+                            cfg.discovery_interval_secs = effective;
                         }
                         // 设备名无条件消毒, 不只是判空:
                         // 配置文件是可以被手工改的, 里面塞一个带 `\n` 的名字

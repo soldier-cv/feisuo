@@ -1,7 +1,6 @@
 //! 桌面端「Rust 命令 ↔ 前端调用」双向对照守卫。
 //!
-//! 起因: 曾经为"托盘常驻隐藏窗口"新增 `ensure_window_visible` 唤窗命令。
-//! 那套形态已废除（主窗口始终显示、关窗即退出），命令与全部调用点已移除。
+//! 起因: "关窗最小化到托盘"形态下新增了 `ensure_window_visible` 唤窗命令。
 //! 这里守的是命令注册与前端调用的双向一致 —— 这类"后端加了能力 /
 //! 前端忘了调"的失配, 编译期完全无感 —— Rust 侧
 //! `generate_handler!` 只是多一项, TS 侧类型也不会报错, 运行时才表现为
@@ -323,13 +322,18 @@ fn engine_health_must_be_queried_not_inferred() {
     );
 }
 
-/// 主窗口始终显示：关窗即退出，不再有"隐藏→唤出"形态。
+/// 关窗 = 最小化到托盘：原生层拦截关闭、引擎继续运行，托盘负责唤回。
 ///
-/// 曾经的 `ensure_window_visible` 命令及前端全部调用点已移除；主窗口配置
-/// 必须是 `visible: true`，且不再拦截原生关闭请求。任何一边回退都会让
-/// "拖到任务栏按钮没反应"那类问题以另一种形式复现。
+/// 曾经有一版改成"主窗口始终显示、关窗即退出"，托盘图标随进程一起消失，
+/// 用户误以为程序丢了。现在恢复"关窗隐藏到托盘"，但**不**恢复早已删除的
+/// 三选项设置（close_action）—— 彻底退出仍只走托盘菜单。
+///
+/// 这里把三件事钉死，缺一边就会出现"关了退不出 / 关了回不来 / 事件看不见"：
+/// 1. main.rs 必须拦截 CloseRequested 并 hide()，而不是让它退出进程；
+/// 2. 单实例二次启动必须 show() 隐藏窗口；
+/// 3. `ensure_window_visible` 命令必须在前端有真实调用点（审批 / 传输终态）。
 #[test]
-fn main_window_must_always_be_visible_and_close_must_exit() {
+fn close_must_minimize_to_tray_and_events_must_wake_the_window() {
     // desktop_src() 指向 src-tauri/src，配置文件在其上一级 src-tauri/
     let conf_path = desktop_src()
         .parent()
@@ -338,32 +342,65 @@ fn main_window_must_always_be_visible_and_close_must_exit() {
     let conf = read(&conf_path);
     assert!(
         conf.contains("\"visible\": true"),
-        "主窗口必须 visible: true —— 隐藏窗口在 Windows 上没有任务栏按钮，\
-         拖文件到任务栏不会有任何反应"
+        "启动时仍应直接显示主窗口 —— 只有'关窗'才隐藏到托盘"
     );
 
     let main_rs = read(&desktop_src().join("main.rs"));
+    for needed in ["prevent_close", "window.hide()", "WindowEvent::CloseRequested"] {
+        assert!(
+            main_rs.contains(needed),
+            "main.rs 缺少 `{needed}` —— 关窗必须拦截并隐藏到托盘，而不是退出进程"
+        );
+    }
+    // 单实例回调里必须 show()：只 unminimize() 对隐藏窗口无效。
+    let single_instance = main_rs
+        .split("tauri_plugin_single_instance::init")
+        .nth(1)
+        .unwrap_or("")
+        .split(".manage(")
+        .next()
+        .unwrap_or("");
     assert!(
-        !main_rs.contains("prevent_close"),
-        "main.rs 不得再拦截 CloseRequested —— 关窗应真正退出，而不是隐藏到托盘"
+        single_instance.contains("window.show()"),
+        "单实例二次启动没有 show() —— 关窗后再次启动程序将无法唤回主窗口"
     );
 
     let app = read(&ui_src().join("App.vue"));
     let bridge = read(&ui_src().join("api").join("feisuoBridge.ts"));
-    for token in ["ensureWindowVisible", "closeToTray", "hideWindow"] {
+    let commands = read(&desktop_src().join("commands.rs"));
+    assert!(
+        bridge.contains("ensure_window_visible"),
+        "桥接层缺少 ensure_window_visible 命令调用"
+    );
+    let wake_calls = app.matches("FeisuoBridge.ensureWindowVisible()").count();
+    assert!(
+        wake_calls >= 4,
+        "App.vue 必须在审批、传输完成、传输失败、引擎故障四类事件里调用 \
+         ensureWindowVisible()（当前只有 {wake_calls} 处）—— \
+         隐藏窗口里的弹窗和提示用户根本看不见"
+    );
+    // 命令实现必须把"最小化"也当作隐藏，Windows 上 is_visible() 对
+    // 最小化窗口返回 true，只判它会让所有唤窗路径静默失效。
+    assert!(
+        commands.contains("is_minimized()"),
+        "ensure_window_visible 必须把最小化窗口也唤回来"
+    );
+    for token in ["closeToTray", "hideWindow"] {
         assert!(
             !app.contains(token) && !bridge.contains(token),
-            "前端不得再出现 `{token}` —— 那是'关窗隐藏→拖放唤出'旧形态的残留"
+            "前端不应出现 `{token}` —— 隐藏由 Rust 原生层统一处理，\
+              保留 JS 旁路会重复引入两套关窗路径"
         );
     }
 
-    let commands = read(&desktop_src().join("commands.rs"));
-    for token in ["ensure_window_visible", "hide_window"] {
-        assert!(
-            !commands.contains(token),
-            "commands.rs 不得再出现 `{token}` 命令 —— 旧形态已废除"
-        );
-    }
+    assert!(
+        commands.contains("pub fn ensure_window_visible"),
+        "commands.rs 缺少 ensure_window_visible 命令定义"
+    );
+    assert!(
+        !commands.contains("pub fn hide_window"),
+        "commands.rs 不应再有 hide_window —— 隐藏在 on_window_event 里直接完成"
+    );
 }
 
 /// 拖放落点必须跟随光标的**就近聚焦**，且"放大的是谁就发给谁"。

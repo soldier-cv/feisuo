@@ -211,6 +211,11 @@ class MainActivity : Activity() {
         // 这里只读系统服务，不碰任何阻塞的 core 接口。
         updateNotificationStatus()
 
+        // 回到前台 → 退出待命：恢复全量组播发现并重新拿组播锁。
+        // App 退到后台时 onPause 会切回待命（释放锁、只单播保活），
+        // 这样长时间挂着也能让 Wi-Fi 网卡深睡，大幅降低待命耗电。
+        FeisuoDaemonService.setStandby(this, false)
+
         // 回到前台就恢复名册轮询：发现服务的设备表在后台一直在更新，
         // 界面只需要把它读出来。配对的电脑上线/下线因此是**自动**的，
         // 不需要用户去点"刷新设备"。
@@ -237,6 +242,10 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        // 界面不可见 → 进入待命：core 只向已配对设备单播，释放组播锁省电。
+        // TCP 接收与 UDP 应答照常，电脑仍能发现并发文件过来。
+        FeisuoDaemonService.setStandby(this, true)
+
         // 界面不可见时停止轮询与倒计时：后台常驻只负责收文件，
         // 没必要为一个看不见的 TextView 每秒唤醒一次。
         stopRosterPolling()

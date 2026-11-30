@@ -1671,7 +1671,7 @@
 
               <div class="setting-item-block">
                 <div class="setting-desc-text">
-                  <strong title="登录系统时自动在后台启动并驻留托盘">开机自启动</strong>
+                  <strong title="登录系统时自动启动飞梭；关窗后仍在托盘驻留">开机自启动</strong>
                   <span v-if="!updateStatus.isInstalled && localInfo.autostart" class="setting-sub-hint warn-hint">
                     <i class="ph ph-warning"></i> 便携版自启依赖当前文件路径，请勿移动或删除程序
                   </span>
@@ -1702,6 +1702,20 @@
                     :options="concurrentOptions"
                     @change="saveSettings"
                     aria-label="最大并发传输数"
+                  />
+                </div>
+              </div>
+
+              <div class="setting-item-block">
+                <div class="setting-desc-text">
+                  <strong title="发现信标发送间隔。间隔越大越省电，但新设备出现的延迟也越大">发现频率</strong>
+                  <span class="setting-sub-hint">影响耗电与新设备出现速度</span>
+                </div>
+                <div class="select-compact">
+                  <CustomSelect
+                    v-model="discoveryIntervalSelect"
+                    :options="discoveryIntervalOptions"
+                    aria-label="发现频率"
                   />
                 </div>
               </div>
@@ -2855,6 +2869,7 @@ const localInfo = reactive<LocalDeviceInfo>({
   max_history_records: 500,
   record_retention_days: 30,
   max_concurrent_transfers: 3,
+  discovery_interval_secs: 10,
   theme: "dark",
   device_count: 0,
   trusted_count: 0,
@@ -3295,6 +3310,23 @@ const concurrentTransfersSelect = computed({
   get: () => String(localInfo.max_concurrent_transfers || 3),
   set: (v: string) => {
     localInfo.max_concurrent_transfers = Number(v) || 3;
+    void saveSettings();
+  },
+});
+
+// 发现频率：默认 10 秒（省电），3 秒档用于"设备上线要立刻看到"的场景。
+// Rust 侧与单播兜底、在线 TTL 都按这个值联动。
+const discoveryIntervalOptions: SelectOption[] = [
+  { value: "3", label: "快速（3 秒）" },
+  { value: "10", label: "均衡（10 秒，推荐）" },
+  { value: "20", label: "省电（20 秒）" },
+  { value: "30", label: "极省电（30 秒）" },
+];
+
+const discoveryIntervalSelect = computed({
+  get: () => String(localInfo.discovery_interval_secs || 10),
+  set: (v: string) => {
+    localInfo.discovery_interval_secs = Number(v) || 10;
     void saveSettings();
   },
 });
@@ -4050,6 +4082,9 @@ onMounted(async () => {
   unlisteners.push(
     await FeisuoBridge.onTransferProgress(handleTransferProgress),
     await FeisuoBridge.onApprovalRequest((req) => {
+      // 审批弹窗必须由人决定，而 core 只等 60 秒。窗口隐藏在托盘时弹窗
+      // 用户看不见，结果就是静默等满超时被拒 —— 必须先把窗口唤回来。
+      void FeisuoBridge.ensureWindowVisible();
       // 同一个 approval_id 再次到达 = core 检测到**对方出示的码**不匹配，
       // 在同一窗口里要求重试（§2.3）。本机码不变，用户只需再念一遍。
       // 判定要跟"上次提交的 id"比而不是跟 `pendingApproval` 比 ——
@@ -4065,14 +4100,16 @@ onMounted(async () => {
       lastSubmittedApprovalId.value = "";
       pendingApproval.value = req;
     }),
-    await FeisuoBridge.onWindowCloseRequested(requestClose),
     // 发现事件只做"有新设备"的提示节拍, 列表本身仍以主动拉取为准, 避免频繁重排
     await FeisuoBridge.onDeviceDiscovered(() => scheduleDeviceRefresh()),
     await FeisuoBridge.onConfigUpdated(async () => {
       await loadLocalInfo();
     }),
     await FeisuoBridge.onEngineError((msg) => {
-      // 引擎启动失败意味着所有传输都不会工作，必须明确告知用户。
+      // 引擎启动失败意味着所有传输都不会工作。托盘常驻 + 开机自启下
+      // 窗口根本不显示，用户只看到一个托盘图标，以为一切正常 ——
+      // 必须唤窗明确告知，否则是最难自查的一类故障。
+      void FeisuoBridge.ensureWindowVisible();
       engineError.value = msg;
       engineOnline.value = false;
       showToast("局域网守护引擎启动失败", true);
@@ -4250,6 +4287,10 @@ async function syncEngineStatus() {
     const st = await FeisuoBridge.getEngineStatus();
     engineOnline.value = st.running;
     engineError.value = st.error ?? "";
+    // 事件 feisuo://engine-error 在 setup() 的 spawn 里发出，实测比前端
+    // 挂载监听器早 8ms 必被丢弃 —— 这里的状态查询才是可靠兜底。
+    // 唤窗也必须放在这里，否则事件一丢就又变成静默故障。
+    if (!st.running) void FeisuoBridge.ensureWindowVisible();
   } catch {
     // 命令本身调不通(例如后端在重启): 保守地标为离线, 但不要覆盖已有错误文案
     engineOnline.value = false;
@@ -5204,8 +5245,11 @@ function handleTransferProgress(p: TransferProgress) {
     }, lingerMs);
 
     if (kind === "Completed") {
+      // 无人值守场景下窗口多半在托盘里，不唤窗的话文件早已收到却毫无提示。
+      void FeisuoBridge.ensureWindowVisible();
       showToast(`${item.current_file} ${p.direction === "Send" ? "发送完成" : "接收完成"}`);
     } else if (kind === "Failed") {
+      void FeisuoBridge.ensureWindowVisible();
       showToast(`${item.current_file} 传输失败: ${reason || "未知原因"}`, true);
     } else if (kind === "Cancelled") {
       showToast(`${item.current_file} 传输已取消`, true);
@@ -7047,6 +7091,8 @@ async function saveSettings() {
       log_level: localInfo.log_level,
       max_history_records: localInfo.max_history_records,
       record_retention_days: localInfo.record_retention_days,
+      max_concurrent_transfers: localInfo.max_concurrent_transfers,
+      discovery_interval_secs: localInfo.discovery_interval_secs,
       theme: store.theme,
     });
     showToast("设置已保存");
@@ -7346,12 +7392,12 @@ async function toggleMaximize() {
 }
 
 /**
- * 关闭主窗口：主窗口始终显示，关窗即退出应用（标准桌面行为）。
+ * 关闭主窗口 = 最小化到系统托盘，进程与局域网引擎继续运行。
  *
- * 早先是"关窗最小化到托盘"：窗口隐藏后任务栏没有按钮，拖文件到任务栏
- * 不会有任何反应；而拖放/审批/传输完成又不得不靠一套"隐藏→唤出"链路
- * 把窗口叫回来。现在主窗口始终显示，那条链路已整体移除，关闭就按用户
- * 直觉走：真的关掉。
+ * 隐藏由 Rust 在原生 CloseRequested 里统一拦截（标题栏 × 与 Alt+F4 都覆盖），
+ * 前端不再自己执行隐藏，也不弹"最小化 / 退出"选择框：彻底退出只走托盘菜单
+ * 的「退出飞梭」，避免误触切断服务、让对端看到"设备突然失联"。
+ * 需要把窗口叫回来的事件走 FeisuoBridge.ensureWindowVisible()。
  */
 function requestClose() {
   void FeisuoBridge.closeWindow();

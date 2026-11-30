@@ -43,6 +43,9 @@ class FeisuoDaemonService : Service() {
         const val ACTION_REFRESH = "net.findfine.feisuo.action.REFRESH_NOTIFICATION"
         private const val ACTION_ALLOW = "net.findfine.feisuo.action.ALLOW"
         private const val ACTION_REJECT = "net.findfine.feisuo.action.REJECT"
+        /** 切换待命/活跃发现模式：App 退后台 → 待命（释放组播锁），回前台 → 活跃 */
+        private const val ACTION_SET_STANDBY = "net.findfine.feisuo.action.SET_STANDBY"
+        private const val EXTRA_STANDBY = "standby"
         private const val EXTRA_APPROVAL_ID = "approval_id"
         /** 改名后随刷新通知一起带进来，省一次阻塞的配置读取 */
         private const val EXTRA_DEVICE_NAME = "device_name"
@@ -57,6 +60,27 @@ class FeisuoDaemonService : Service() {
          *
          * @param deviceName 传了就同时更新通知里的设备名（用户刚改完名）。
          */
+        /**
+         * App 前台/后台切换时通知服务切换发现模式。
+         *
+         * 待命时释放 MulticastLock，让 Wi-Fi 网卡可以过滤组播、进入深睡；
+         * 活跃时重新拿锁做全量发现。core 侧同时切换为"只向已知端点单播"。
+         */
+        fun setStandby(context: Context, standby: Boolean) {
+            // 用户点通知栏「停止」后服务已销毁。此时若 onResume/onPause
+            // 再 startService，会把刚停掉的服务**重新拉起来**、引擎和组播锁
+            // 一起复活 —— 与用户意图直接相反。引擎没跑就没有模式可切。
+            if (!FeisuoRuntime.isEngineRunning()) return
+            try {
+                val i = Intent(context, FeisuoDaemonService::class.java)
+                    .setAction(ACTION_SET_STANDBY)
+                    .putExtra(EXTRA_STANDBY, standby)
+                context.startService(i)
+            } catch (e: Exception) {
+                Log.w(TAG, "切换待命模式失败: ${e.message}")
+            }
+        }
+
         fun refreshNotification(context: Context, deviceName: String? = null) {
             try {
                 val i = Intent(context, FeisuoDaemonService::class.java)
@@ -73,6 +97,9 @@ class FeisuoDaemonService : Service() {
 
     private var multicastLock: MulticastLock? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    /** 当前是否待命。初始为活跃（服务由前台 Activity 拉起），退后台才切待命。 */
+    @Volatile
+    private var standby = false
     /** 审批监听线程; 停止服务时必须结束它, 否则它会一直占着引擎句柄 */
     private var approvalThread: Thread? = null
     /**
@@ -238,6 +265,10 @@ class FeisuoDaemonService : Service() {
                 FeisuoRuntime.ensureStarted(ctx)
                 if (FeisuoRuntime.isEngineRunning()) {
                     Log.i(TAG, "core 引擎就绪, 自连待命中")
+                    // 引擎是在后台线程晚于 onResume/onPause 起来的。若这期间
+                    // App 已经退到后台，core 仍持有默认的活跃态 —— 必须把
+                    // 当前模式补一遍，否则"待命但仍在发组播"会一直耗电。
+                    FeisuoRuntime.setDiscoveryStandby(standby)
                     // 通知栏是用户判断"飞梭还开着吗"的唯一地方。
                     // 引擎起来之前只能写静态文案，现在把真实设备名补上去 ——
                     // 否则同一局域网里三台手机的通知长得一模一样。
@@ -292,6 +323,10 @@ class FeisuoDaemonService : Service() {
             refreshPersistentNotification()
             return START_NOT_STICKY
         }
+        if (intent != null && ACTION_SET_STANDBY == intent.action) {
+            applyStandby(intent.getBooleanExtra(EXTRA_STANDBY, true))
+            return START_NOT_STICKY
+        }
         if (intent != null && ACTION_STOP == intent.action) {
             Log.i(TAG, "收到停止指令, 结束守护服务")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -308,7 +343,7 @@ class FeisuoDaemonService : Service() {
             return START_NOT_STICKY
         }
         // 通知已在 onCreate 挂好(必须早于 5 秒限制), 这里只做状态日志。
-        Log.i(TAG, "前台服务已挂载通知，处于局域网待命状态")
+        Log.i(TAG, "前台服务已挂载通知，局域网服务运行中")
         return START_NOT_STICKY
     }
 
@@ -438,6 +473,32 @@ class FeisuoDaemonService : Service() {
         }
     }
 
+    /**
+     * 切换活跃 / 待命发现模式。
+     *
+     * 待命（App 退到后台）时：
+     *   - core 只向信任库里的已知端点每 30 秒单播一次，不发组播/广播；
+     *   - 这里释放 MulticastLock，Wi-Fi 网卡得以过滤组播、进入深睡 ——
+     *     这是待命期最大的省电项。
+     * 活跃（App 回前台）时反过来：core 恢复全量组播发现，这里重新拿锁。
+     *
+     * 接收循环从不关闭，单播 Probe 仍会被应答，所以已配对电脑仍能发现本机。
+     */
+    private fun applyStandby(value: Boolean) {
+        if (standby == value) return
+        standby = value
+        if (!FeisuoRuntime.setDiscoveryStandby(value) && FeisuoRuntime.isEngineRunning()) {
+            Log.w(TAG, "core 未确认待命模式切换，Kotlin 与 core 状态可能分叉")
+        }
+        if (value) {
+            releaseMulticastLock()
+            Log.i(TAG, "进入待命模式：已释放组播锁，仅向已配对设备单播保活")
+        } else {
+            acquireMulticastLock()
+            Log.i(TAG, "进入活跃发现模式：已重新获取组播锁，恢复全量发现")
+        }
+    }
+
     private fun acquireMulticastLock() {
         // BOOT_COMPLETED 触发时 Wi-Fi 往往还没关联成功，
         // 旧实现失败后不再重试，导致整个进程生命周期内 mDNS 全被过滤。
@@ -476,8 +537,10 @@ class FeisuoDaemonService : Service() {
             val connectivityManager = getSystemService(ConnectivityManager::class.java) ?: return
             val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    Log.i(TAG, "网络可用: $network, 重新确认组播锁")
-                    acquireMulticastLock()
+                    Log.i(TAG, "网络可用: $network, ${if (standby) "待命模式不重取组播锁" else "重新确认组播锁"}")
+                    // 待命时刻意不重取：那会让 Wi-Fi 重新为组播保持唤醒，
+                    // 把刚省下来的电又花回去。回前台时 applyStandby 会拿。
+                    if (!standby) acquireMulticastLock()
                     // 电脑大概率是刚重新出现在局域网里, 把上次分享失败
                     // 而暂存的文件补发出去。
                     retryPendingOnWorker()

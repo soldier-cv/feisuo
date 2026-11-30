@@ -991,8 +991,8 @@ pub fn authorize(
 
 | 事实 | 证据位置 |
 |:---|:---|
-| 在线表 TTL 只有 **20 秒** | `core/src/discovery/mod.rs:16` `DEVICE_TTL_SECS = 20` |
-| 信标每 3 秒一轮 ⇒ **连丢 7 轮就被删** | `discovery/mod.rs:444` `map.retain(\|_, d\| (now - d.last_seen_secs) < DEVICE_TTL_SECS)` |
+| 在线表 TTL 最小 **30 秒**，现按信标间隔联动为 `max(30s, 间隔 × 3)` | `core/src/discovery/mod.rs` `DEVICE_TTL_SECS` / `device_ttl_secs()` |
+| 信标默认每 10 秒一轮（可配 3~30 秒）⇒ 约**连丢 3 轮就被删** | `discovery/mod.rs` `map.retain(\|_, d\| (now - d.last_seen_secs) < ttl)` |
 | `get_online_devices()` **只返回这张在线表** | `discovery/mod.rs:601-610` |
 | 信任库**没有"最后一次在线时间"字段** | `trust_store.rs:99-108` 只有 `last_ip` / `bound_at` |
 | 侧栏**从不查信任库** | `ui/src/App.vue` 侧栏只消费 `store.devices`（= `get_online_devices`）；信任库仅设置页 `get_trusted_devices` 使用 |

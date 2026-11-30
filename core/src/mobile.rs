@@ -153,6 +153,32 @@ pub extern "system" fn Java_net_findfine_feisuo_NativeBridge_nativeSetDeviceName
     }
 }
 
+/// 切换发现服务的待命模式（Android App 退到后台 / 回前台时调用）。
+///
+/// 对应 Kotlin: `NativeBridge.nativeSetDiscoveryStandby(standby: Boolean): Boolean`
+/// 返回 true 表示切换成功。
+#[no_mangle]
+pub extern "system" fn Java_net_findfine_feisuo_NativeBridge_nativeSetDiscoveryStandby<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    standby: jboolean,
+) -> jboolean {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        host::set_discovery_standby(host::current_handle(), standby != 0)
+    }));
+    match result {
+        Ok(Ok(())) => 1,
+        Ok(Err(e)) => {
+            host::log_error(&format!("切换待命模式失败: {e}"));
+            0
+        }
+        Err(_) => {
+            host::log_error("切换待命模式时发生 panic, 已在 FFI 边界拦截");
+            0
+        }
+    }
+}
+
 /// 取下一个待审批请求 (最多等待 timeoutMs 毫秒); 没有则返回 null。
 ///
 /// 对应 Kotlin: `NativeBridge.nativeNextApproval(timeoutMs: Int): String?`

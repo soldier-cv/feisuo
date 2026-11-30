@@ -122,27 +122,31 @@ flowchart TB
    - 方式一：注册表 `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run` 添加自启项，附加启动参数 `--daemon`。
    - 方式二（更佳）：调用 Windows **Task Scheduler (任务计划程序)** API 创建登录自启任务。
      - 优势：绕过 UAC 弹窗限制，开机无需管理员再次确认；支持“网络连接成功后立即触发”的高级条件。
-2. **托盘常驻与无窗运行**：
-   - 当启动带 `--daemon` 参数时，主窗口保持 `visible: false`，仅在系统托盘通知区展示小图标；
-   - 拦截主窗口关闭事件（`CloseRequested`）：调用 `window.hide()`，禁止真正 `ExitProcess`；
-   - 托盘菜单提供快捷操作：“打开主面板”、“打开接收文件夹”、“开机自启动开关”、“退出飞梭”。
-3. **防火墙静默穿透**：
+2. **托盘常驻与关窗行为**：
+    - 启动时直接显示主窗口（自启与手动启动一致，`--daemon` 不再改变窗口可见性）；
+    - 关闭主窗口（标题栏 × / Alt+F4 / 自绘关闭按钮）统一在原生层拦截 `CloseRequested`，调用 `window.hide()` 最小化到托盘，进程与局域网引擎继续运行；
+    - 托盘菜单提供：“打开面板”、“发送剪贴板”、“接收目录”、“日志目录”、“检查更新”、“退出飞梭”。**彻底退出只走「退出飞梭」**；
+    - 关键事件（人工审批、传输完成/失败、引擎启动失败）通过 `ensure_window_visible` 主动唤回窗口，否则隐藏窗口里的提示用户看不见。
+ 3. **防火墙静默穿透**：
    - 安装包（Inno Setup / MSI）在初次安装阶段自动向 Windows Defender 防火墙注册允许飞梭进程的入站 UDP/TCP 端口规则，避免日常使用弹出“Windows 安全警报”打扰用户。
 4. **单实例互斥与二次启动激活 (Single Instance)**：
-   - 基于命名互斥体与本地 IPC（`tauri-plugin-single-instance`），严格禁止多进程多开，杜绝局域网发现与传输端口（UDP 5353 / TCP 53317）冲突；
+   - 基于命名互斥体与本地 IPC（`tauri-plugin-single-instance`），严格禁止多进程多开，杜绝局域网发现与传输端口（UDP 42101 / TCP 42100）冲突；
    - 用户双击可执行文件或从快捷方式二次启动时，新进程向首个实例发送指令后立即退出；
-   - 已运行的首个实例收到通知后，自动唤出、恢复最小化并聚焦已有主窗口（若二次启动带 `--daemon` 参数则保持托盘后台静默）。
+   - 已运行的首个实例收到通知后，先 `show()` 再恢复最小化并聚焦已有主窗口（关窗后窗口是隐藏的，只 `unminimize()` 无效）；带 `--daemon` 参数时保持托盘后台静默。
 
 ### 3.2 Android 移动端实现方案（随用随开 · 退出即停 · 锁屏保障）
 按用户与轻量无打扰产品设计，Android 端**彻底去除开机自启与 24x7 强行后台驻留**，杜绝偷跑流量与电量消耗：
 1. **去开机自启与去常驻**：
    - 移除 `RECEIVE_BOOT_COMPLETED` 广播接收器；不向系统申请自启动；
    - 随应用启动激活服务（`android:stopWithTask="true"`），在用户滑动清除卡片或退出时调用 `onTaskRemoved` 立即 `stopSelf()` 并完全关闭 Rust 网络引擎 (`FeisuoRuntime.shutdown()`)，零后台驻留。
-2. **锁屏与熄屏可用性保障**：
-   - 当应用处于打开状态且用户关闭手机屏幕（锁屏）时，为了防止 Android 系统休眠 Wi-Fi 网卡组播过滤机制导致局域网无法探测，服务持有 `WifiManager.MulticastLock`；
-   - 在活跃传输进行期间持有 `PowerManager.PARTIAL_WAKE_LOCK`，确保大文件传输在锁屏期间不被系统挂起中断。
+2. **活跃 / 待命双模式（待命节电的核心）**：
+   - **活跃**（App 在前台）：持有 `WifiManager.MulticastLock`，core 发全量组播/广播信标，新设备也能互相发现；
+   - **待命**（App 退到后台）：释放 `MulticastLock` 让 Wi-Fi 网卡过滤组播、进入深睡；core 切为"只向信任库里的已知端点每 10 秒单播一次"，对端名册靠 `mark_seen` 保持在线。UDP 42101 接收循环与 TCP 42100 常开，**单播 Probe 照常应答**，已配对电脑仍可随时发现并发文件。代价是待命期新设备无法靠广播发现你，需 App 回前台开窗；
+   - 模式由 `MainActivity.onResume/onPause` 经 `FeisuoDaemonService.setStandby()` 下发，JNI `nativeSetDiscoveryStandby` 传到 core，广播循环每轮读取，下一轮立即生效。
+   - 前台服务存活期间持有 `WifiManager.MulticastLock`，防止系统休眠 Wi-Fi 组播过滤导致局域网无法探测（这是当前实现）；
+   - **待改进**：设计稿曾要求"活跃传输期间持有 `PowerManager.PARTIAL_WAKE_LOCK`"，当前代码并未实现。没有 CPU 唤醒锁对电量是好事，但大文件传输在锁屏 / Doze 下可能被挂起，需要在"传输可靠性"与"耗电"之间权衡后再决定是否补上。
 3. **会话级前台服务通知**：
-   - 启动具有 `foregroundServiceType="connectedDevice|dataSync"` 的临时会话通知；
+   - 启动具有 `foregroundServiceType="connectedDevice"` 的临时会话通知；
    - 通知文案明确提示：“`局域网待命中 · 锁屏状态下可正常接收`”，用户一眼可知运行状态并可一键停止服务。
 4. **网络状态动态自愈监听**：
    - 注册 `ConnectivityManager.NetworkCallback`，一旦手机连接至家庭/办公室 Wi-Fi，立即主动向局域网广播探测包，与电脑握手复联。
@@ -174,7 +178,7 @@ flowchart TB
   }
   ```
 
-- **广播目标**（每 3 秒一轮，`DiscoveryService::compute_broadcast_targets`）：
+- **广播目标**（默认每 10 秒一轮，可在设置页调整为 3~30 秒，`DiscoveryService::compute_broadcast_targets`）：
   1. `127.0.0.1:<discovery_port>` 与 `127.255.255.255:<port>`
      —— 回环受限广播，实测可送达同机任意回环地址上的监听者，
      让同机双实例（联调 / 自动化测试）也能互相发现；
@@ -188,8 +192,27 @@ flowchart TB
   签名验不过直接丢；按 `device_id` 过滤掉自己。
   离线设备在 `get_online_devices()` 中按 `last_seen_secs` 阈值剔除。
 
+### 4.1.1 节电与发现节奏
+
+发现服务是常驻进程里最耗电的部分：每个信标在接收端要做一次 Ed25519 验签
+与多次 SQLite 写入；虚拟网卡多的机器每轮发出的包数可达 80+。因此：
+
+- 信标间隔由 `AppConfig.discovery_interval_secs` 控制，默认 **10 秒**，
+  设置页可选 3 / 10 / 20 / 30 秒；修改后**下一轮立即生效**，无需重启。
+- **单播兜底**保持约 30 秒一轮（P1 发现延迟验收线），按当前间隔换算成
+  `max(1, 30 / interval)` 轮，不随间隔放大而退化。
+- **在线 TTL** 与间隔联动：`max(30s, interval × 3)`。下限 30 秒是为了容忍
+  混合节奏的局域网：对端待命时每 10 秒发一包，而本机配 3 秒时旧下限
+  20 秒只能容忍 1 次丢包，设备列表会反复闪烁。
+- **Android 待命节电**：App 退到后台后 `MulticastLock` 释放、组播/广播
+  目标全部跳过，只向信任库已知端点每 10 秒单播一次（`STANDBY_INTERVAL_SECS`，
+  与默认活跃档一致，避免节奏不匹配导致对端误判离线）。回前台时模式切换
+  会唤醒正在 sleep 的广播循环，立即恢复全量发现。
+  TCP 接收与 UDP 应答从不停，传输本身不节电。
+- 由于没有 CPU WakeLock，Doze 仍可能挂起传输（见 §3.2 的待改进项）。
+
 ### 4.2 自连握手流程
-1. **广播阶段**：引擎每 3 秒发一轮签名信标；
+1. **广播阶段**：引擎按 `config.discovery_interval_secs` 发一轮签名信标（默认 10 秒，可调 3~30 秒）；
 2. **IP 历史回呼**：并发单播探测信任库里的旧 IP
    （单播用 **socket 实际绑定端口**而非配置值 —— 端口被占用回退时
    用配置端口单播永远发不到对方）；

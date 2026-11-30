@@ -27,6 +27,8 @@ export interface LocalDeviceInfo {
   allowed_peer_subnets: string[];
   /** 最大并发传输任务数 */
   max_concurrent_transfers: number;
+  /** 发现信标发送间隔（秒）。越大越省电，发现延迟也越大。 */
+  discovery_interval_secs: number;
 }
 
 /** 更新流程阶段 (与 Rust 侧 UpdatePhase 一一对应) */
@@ -679,6 +681,7 @@ export class FeisuoBridge {
         max_history_records: 500,
         record_retention_days: 30,
         max_concurrent_transfers: 3,
+        discovery_interval_secs: 10,
         theme: "dark",
         device_count: 1,
         trusted_count: 1,
@@ -1346,11 +1349,17 @@ export class FeisuoBridge {
     await invokeSafe<void>("toggle_maximize_window");
   }
 
-  /** 关闭主窗口：主窗口始终显示，关窗即退出应用（标准桌面行为）。 */
+  /** 关闭主窗口：原生层拦截后隐藏到托盘，进程与引擎继续运行。 */
   static async closeWindow(): Promise<void> {
     if (notInTauri()) return;
     const { getCurrentWindow } = await import("@tauri-apps/api/window");
     await getCurrentWindow().close();
+  }
+
+  /** 把隐藏在托盘的主窗口唤回前台（审批 / 传输终态 / 引擎故障时调用）。 */
+  static async ensureWindowVisible(): Promise<void> {
+    if (notInTauri()) return;
+    await invokeSafe<void>("ensure_window_visible");
   }
 
   static async startWindowDragging(): Promise<void> {
@@ -1481,6 +1490,10 @@ export class FeisuoBridge {
      * 而不是"存下一条用不了的配置"。
      */
     allowed_peer_subnets?: string[];
+    /** 发现信标间隔（秒），限 3..=30 */
+    discovery_interval_secs?: number;
+    /** 最大并发传输任务数，限 1..=10 */
+    max_concurrent_transfers?: number;
   }): Promise<boolean> {
     if (notInTauri()) return true;
     const { invoke } = await import("@tauri-apps/api/core");
@@ -1597,13 +1610,6 @@ export class FeisuoBridge {
     if (notInTauri()) return () => {};
     const { listen } = await import("@tauri-apps/api/event");
     return await listen<ApprovalRequest>("feisuo://transfer-approval", (e) => cb(e.payload));
-  }
-
-  /** 原生关闭 (Alt+F4 / 标题栏 ×) 被拦截后由后端派发, 前端据此弹出选择框 */
-  static async onWindowCloseRequested(cb: () => void): Promise<() => void> {
-    if (notInTauri()) return () => {};
-    const { listen } = await import("@tauri-apps/api/event");
-    return await listen("feisuo://window-close-requested", () => cb());
   }
 
   static async onConfigUpdated(cb: () => void): Promise<() => void> {

@@ -126,6 +126,24 @@ object FeisuoRuntime {
     fun isEngineRunning(): Boolean = engine != NativeBridge.INVALID_HANDLE
 
     /**
+     * 切换发现服务的待命模式。
+     *
+     * 待命时 core 只向信任库里的已知端点单播、不发组播/广播，宿主因此可以
+     * 释放 `WifiManager.MulticastLock`、让 Wi-Fi 网卡深睡；接收循环照常，
+     * 单播 Probe 仍会应答。引擎没起来时是 no-op（返回 false），不能让
+     * Activity 的 onResume/onPause 因为引擎还在后台线程启动而崩溃。
+     */
+    fun setDiscoveryStandby(standby: Boolean): Boolean {
+        if (!isEngineRunning()) return false
+        return try {
+            NativeBridge.setDiscoveryStandby(standby)
+        } catch (e: Throwable) {
+            Log.e(TAG, "切换待命模式异常: ${e.message}", e)
+            false
+        }
+    }
+
+    /**
      * 启动失败原因; null 表示正常。
      * 界面应当把它显示出来, 而不是让用户对着一个"搜不到设备"的界面发呆。
      */

@@ -1,9 +1,10 @@
-//! 托盘形态守卫（主窗口始终显示）。
+//! 托盘形态守卫（关窗最小化到托盘）。
 //!
-//! 早先这里钉死"左键只认抬起 / 唤出必须带前台兜底"——那是"关窗进托盘、
-//! 窗口经常隐藏"形态下的三次返工修复。现在主窗口始终显示、关窗即退出，
-//! 托盘不再承担"唤出面板"的职责，那套逻辑整体删除。
-//! 这里改钉新形态的不变量：托盘不得重新引入隐藏 / 切换 / 唤出逻辑。
+//! 这里钉死"关窗 = 隐藏到托盘、进程与引擎继续运行"的不变量：
+//! - 托盘必须提供「打开面板」入口（菜单 + 左键），否则用户关窗后无法回来；
+//! - 托盘本身不得再"切换"窗口显隐 —— 左键点击只做纯显示，历史上"点一下
+//!   闪一下、只有右键菜单能打开"就是切换语义 + Windows 重复事件造成的；
+//! - 「退出飞梭」仍是唯一彻底退出入口。
 
 use std::path::Path;
 
@@ -26,32 +27,24 @@ fn tray_src() -> String {
 }
 
 #[test]
-fn tray_must_not_have_a_show_panel_menu_item() {
+fn tray_must_expose_a_show_panel_entry() {
     let src = tray_src();
-    assert!(
-        !src.contains("\"show\""),
-        "托盘不应再有「打开面板」菜单项：主窗口始终显示，无需唤出"
-    );
-    assert!(
-        !src.contains("打开面板"),
-        "托盘菜单里不该出现「打开面板」文案"
-    );
+    for needed in ["\"show\"", "打开面板", "fn show_main", "on_tray_icon_event"] {
+        assert!(
+            src.contains(needed),
+            "托盘缺少 {needed}：关窗后窗口隐藏，用户必须能从托盘把面板叫回来"
+        );
+    }
 }
 
 #[test]
-fn tray_must_never_hide_or_toggle_the_main_window() {
+fn tray_must_never_toggle_or_hide_the_main_window() {
     let src = tray_src();
-    for banned in [
-        ".hide()",
-        "fn toggle_main",
-        "fn show_main",
-        "fn ensure_foreground",
-        "on_tray_icon_event",
-    ] {
+    for banned in [".hide()", "fn toggle_main"] {
         assert!(
             !src.contains(banned),
-            "托盘路径不得出现 `{banned}`：主窗口始终显示，关窗即退出，\
-             任何隐藏/切换/唤出逻辑都会把这套形态改回去"
+            "托盘路径不得出现 `{banned}`：左键与菜单都只做纯显示，\
+              隐藏只由主窗口自己的关闭按钮触发"
         );
     }
 }
@@ -75,11 +68,13 @@ fn line_endings_must_not_change_the_verdict() {
     let crlf = lf.replace('\n', "\r\n");
     assert_ne!(lf, crlf, "构造 CRLF 样本失败");
 
+    // 先证明归一化本身真的生效（否则下面的"结论一致"是恒真的空壳断言）
+    assert_eq!(normalize_newlines("a\r\nb\r\nc\nd"), "a\nb\nc\nd");
     assert_eq!(normalize_newlines(&lf), normalize_newlines(&crlf));
 
     // 关键：无论 LF 还是 CRLF，对"是否含被禁模式"必须给出同一结论。
-    let banned_in_lf = lf.contains(".hide()") || lf.contains("fn show_main");
-    let banned_in_crlf =
-        normalize_newlines(&crlf).contains(".hide()") || normalize_newlines(&crlf).contains("fn show_main");
+    let banned_in_lf = lf.contains(".hide()") || lf.contains("fn toggle_main");
+    let banned_in_crlf = normalize_newlines(&crlf).contains(".hide()")
+        || normalize_newlines(&crlf).contains("fn toggle_main");
     assert_eq!(banned_in_lf, banned_in_crlf);
 }

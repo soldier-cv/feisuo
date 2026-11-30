@@ -87,6 +87,15 @@ object NativeBridge {
     }
 
     /**
+     * 切换发现服务的待命模式（App 退到后台 / 回前台时调用）。
+     * 返回 true 表示 core 已收到；引擎未加载时返回 false，调用方按 no-op 处理。
+     */
+    fun setDiscoveryStandby(standby: Boolean): Boolean {
+        if (!loaded) return false
+        return nativeSetDiscoveryStandby(standby)
+    }
+
+    /**
      * 已配对设备的 JSON 数组快照 (供系统分享流程挑选推送目标)。
      * 引擎未启动或读取失败时返回 "[]", 不会是 null。
      */
@@ -203,6 +212,7 @@ object NativeBridge {
     private external fun nativeGetDeviceId(): String?
     private external fun nativeGetConfigJson(): String?
     private external fun nativeSetDeviceName(name: String): String?
+    private external fun nativeSetDiscoveryStandby(standby: Boolean): Boolean
     private external fun nativeGetTrustedDevicesJson(): String?
     private external fun nativeGetRosterJson(): String?
     private external fun nativeGeneratePairPin(): String?

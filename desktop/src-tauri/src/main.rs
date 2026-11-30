@@ -24,7 +24,7 @@ mod tray_guard;
 mod updater;
 
 use std::sync::Arc;
-use tauri::{Emitter, Manager};
+use tauri::{Emitter, Manager, WindowEvent};
 use tracing::{info, warn};
 use feisuo_core::{AppConfig, FeisuoEngine};
 use crate::commands::AppState;
@@ -71,8 +71,11 @@ async fn main() {
             info!("检测到二次启动请求, 参数: {:?}, 工作目录: {}", argv, cwd);
             let is_daemon = argv.iter().any(|arg| arg == "--daemon");
             if !is_daemon {
-                // 主窗口始终显示，不再需要"唤出"；只需把它聚焦到前台。
+                // 关窗后主窗口处于隐藏状态：单实例二次启动必须**先 show()**
+                // 再聚焦。只 unminimize() 对隐藏窗口无效，用户会以为第二次
+                // 启动"没反应"。
                 if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.show();
                     let _ = window.unminimize();
                     let _ = window.set_focus();
                 }
@@ -167,8 +170,8 @@ async fn main() {
                 if let Ok(icon) = tauri::image::Image::from_bytes(include_bytes!("../icons/128x128@2x.png")) {
                     let _ = window.set_icon(icon);
                 }
-                // 主窗口始终显示小窗：自启与手动启动一致，都直接显示。
-                // 不再有"关窗进托盘"的形态，也就不需要按 is_daemon 分流。
+                // 启动时直接显示主窗口；只有"关窗"才隐藏到托盘，
+                // 自启动作与手动启动保持一致，不需要按 is_daemon 分流。
                 let _ = window.show();
                 let _ = window.unminimize();
                 let _ = window.set_focus();
@@ -227,6 +230,24 @@ async fn main() {
 
             Ok(())
         })
+        .on_window_event(|window, event| {
+            // 只拦主窗口：将来加第二个窗口时不能连它的关闭一起吞掉。
+            if window.label() != "main" {
+                return;
+            }
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                // 关窗 = 最小化到系统托盘，进程与引擎继续运行。
+                //
+                // 拦截必须放在原生层而不是前端：标题栏 ×、Alt+F4 都会走这里，
+                // 只拦前端那个自绘按钮会漏掉系统路径。彻底退出仍只走托盘菜单
+                // 的「退出飞梭」，避免用户误触切断局域网服务、让对端看到
+                // "设备突然失联"。
+                api.prevent_close();
+                if let Err(e) = window.hide() {
+                    warn!("最小化到托盘失败: {}", e);
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             commands::get_local_info,
             commands::get_known_places,
@@ -256,6 +277,7 @@ async fn main() {
             commands::get_preferred_endpoint,
             commands::minimize_window,
             commands::toggle_maximize_window,
+            commands::ensure_window_visible,
             commands::get_engine_status,
             commands::probe_device,
             commands::respond_approval,
