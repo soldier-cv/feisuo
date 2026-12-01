@@ -1820,15 +1820,19 @@ class MainActivity : Activity() {
                     }
 
                     else -> {
-                        val file = (dl as UpdateChecker.DownloadResult.Ok).file
-                        pendingApk = file
-                        updateStatusView?.text = "${release.tagName} 已下载并校验通过"
+                        val ok = dl as UpdateChecker.DownloadResult.Ok
+                        // 以**实际下载到的版本**为准：Gitee 附件被清掉时
+                        // UpdateChecker 会回退到 GitHub，那时版本来自 GitHub。
+                        // 还拿原来的 Gitee 结论写界面就成了"写着 A、装的是 B"。
+                        pendingRelease = ok.release
+                        pendingApk = ok.file
+                        updateStatusView?.text = "${ok.release.tagName} 已下载并校验通过"
                         updateActionButton?.apply {
                             visibility = View.VISIBLE
                             isEnabled = true
                             text = "立即安装"
                         }
-                        installPendingApk(file)
+                        installPendingApk(ok.file)
                     }
                 }
             }

@@ -295,7 +295,12 @@ fn gitee_mirror_must_verify_its_own_upload() {
     let at = yml
         .find("Sync Release to Gitee")
         .expect("找不到 Gitee 同步步骤");
-    let step: String = yml[at..].chars().take(9000).collect();
+    // ⚠️ 不写固定字数窗口。这里曾经是 `take(9000)`，而 Gitee 步骤后来
+    // 长到了 9200+ 字符（加超时、加旧附件清理、加源码附件跳过），末尾那句
+    // `throw "未能获取到有效的 Gitee Release ID ..."` 正好被切在窗口之外 ——
+    // 守卫于是报"缺 throw"，看起来像实现坏了，实际上坏的是守卫的窗口。
+    // Gitee 同步是 release.yml 的**最后一步**，取到文件末尾即可。
+    let step: &str = &yml[at..];
 
     assert!(
         step.contains("curl.exe"),
@@ -466,8 +471,43 @@ fn download_url_must_be_allowlisted() {
     );
 }
 
-/// 换名接力的**回滚**不能被删掉。
+/// 抓 `uses: <action>@...` 那个 step 的 `with:` 下某个 `key:` 的值。
 ///
+/// ## 为什么必须跳过注释行
+///
+/// 第一版没跳，而注释里正好写着"不能写 `version: 9`" —— 解析器命中的
+/// 是那行注释，于是断言"找不到 version"而失败。**注释里出现被检查的
+/// 字面量就会污染检查**，所以从一开始就按"配置里有注释"这个事实来写。
+///
+/// 边界按**缩进**判：`with:` 与 `uses:` 同级，子键才更深；走到同级且
+/// 不是 `with:` 的行（即下一个 `- name:`）就停。
+fn action_step_values(src: &str, action: &str, key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = src;
+    while let Some(at) = rest.find(action) {
+        let base_indent = rest[..at]
+            .rsplit('\n')
+            .next()
+            .map(|l| l.len() - l.trim_start().len())
+            .unwrap_or(0);
+        for line in rest[at..].lines().skip(1) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let indent = line.len() - trimmed.len();
+            if indent <= base_indent && !trimmed.starts_with("with:") {
+                break;
+            }
+            if let Some(v) = trimmed.strip_prefix(key) {
+                out.push(v.trim().trim_matches(['"', '\'']).to_string());
+            }
+        }
+        rest = &rest[at + 1..];
+    }
+    out
+}
+
 /// 守卫：pnpm 版本必须**锁死**，且两份 workflow 一致。
 ///
 /// ## 为什么不能写 `version: 9`
@@ -490,47 +530,8 @@ fn pnpm_version_must_be_pinned_and_identical_across_workflows() {
     let ci = workflow_src("ci.yml");
     let release = workflow_src("release.yml");
 
-    // 抓 `pnpm/action-setup` 那一段里的 `version:` 值
-    //
-    // ⚠️ 必须**跳过注释行**。第一版没跳, 而我自己在注释里写了
-    // "不能写 `version: 9`" —— 解析器命中的是那行注释, 于是断言
-    // "找不到 version" 而失败。**注释里出现被检查的字面量, 就会污染检查。**
-    // 这是写"源码级守卫"时反复踩的一类坑, 与其事后修解析器,
-    // 不如从一开始就按"配置里有注释"这个事实来写。
-    let grab = |src: &str| -> Vec<String> {
-        let mut out = Vec::new();
-        let mut rest = src;
-        while let Some(at) = rest.find("pnpm/action-setup") {
-            // 只看 `uses:` 那一行的**缩进之内** —— 否则窗口会一路吃到下一个
-            // step，把别处的 `version:` 也算进来。缩进相同且不是注释的行
-            // 就是这个 step 的边界。
-            let base_indent = rest[..at]
-                .rsplit('\n')
-                .next()
-                .map(|l| l.len() - l.trim_start().len())
-                .unwrap_or(0);
-            for line in rest[at..].lines().skip(1) {
-                let trimmed = line.trim();
-                if trimmed.is_empty() || trimmed.starts_with('#') {
-                    continue;
-                }
-                let indent = line.len() - trimmed.len();
-                // `with:` 与 `uses:` **同级**（都 indent 8），子键才更深（10）。
-                // 所以判据是"同级且不是 with:" 才算走到下一个 step。
-                if indent <= base_indent && !trimmed.starts_with("with:") {
-                    break;
-                }
-                if let Some(v) = trimmed.strip_prefix("version:") {
-                    out.push(v.trim().trim_matches(['"', '\'']).to_string());
-                }
-            }
-            rest = &rest[at + 1..];
-        }
-        out
-    };
-
-    let ci_v = grab(&ci);
-    let rel_v = grab(&release);
+    let ci_v = action_step_values(&ci, "pnpm/action-setup", "version:");
+    let rel_v = action_step_values(&release, "pnpm/action-setup", "version:");
 
     assert!(
         !ci_v.is_empty(),
@@ -590,6 +591,66 @@ fn pnpm_version_must_be_pinned_and_identical_across_workflows() {
         "pnpm {} 与 lockfileVersion {} 不配套 —— \
          升级 pnpm 时必须同时重新生成 ui/pnpm-lock.yaml",
         ci_v[0], lock_v
+    );
+}
+
+/// 守卫：Node 版本必须是具体版本、两份 workflow 一致，且满足 vite 6 的 engines。
+///
+/// ## 为什么这条现在才有
+///
+/// `node-version: 20` 同时踩了两个坑：
+///
+/// 1. **Node 20 已被 GitHub Actions 弃用** —— runner 会打 deprecation
+///    警告，之后直接不再提供该版本，构建在某天早上无声地开始失败；
+/// 2. `20` 是**浮动 major**，CI 与发版各自解析"当前最新的 20.x"，
+///    时间不同就可能不是同一个工具链 —— 与 pnpm 那条守卫同一个道理，
+///    而且同样**不会报错**，只会让"CI 绿的产物"和"发出去的产物"不同。
+///
+/// 现在锁 `26.14.0`（当前 Active LTS）。下限来自 vite 6 的 engines：
+/// `^18.0.0 || ^20.0.0 || >=22.0.0` —— 18/20 都已不被接受（20 弃用），
+/// 所以 major 必须 `>= 22`。
+#[test]
+fn node_version_must_be_pinned_and_identical_across_workflows() {
+    let ci = workflow_src("ci.yml");
+    let release = workflow_src("release.yml");
+
+    let ci_v = action_step_values(&ci, "actions/setup-node", "node-version:");
+    let rel_v = action_step_values(&release, "actions/setup-node", "node-version:");
+
+    assert_eq!(
+        ci_v.len(),
+        1,
+        "ci.yml 里 setup-node 的 node-version 出现 {} 次（{ci_v:?}）—— 解析可能已失效",
+        ci_v.len()
+    );
+    assert_eq!(
+        rel_v.len(),
+        1,
+        "release.yml 里 setup-node 的 node-version 出现 {} 次（{rel_v:?}）—— 解析可能已失效",
+        rel_v.len()
+    );
+    assert_eq!(
+        ci_v, rel_v,
+        "ci.yml 与 release.yml 的 Node 版本不一致: {:?} vs {:?} —— \
+         「CI 绿的版本」与「发版构建的版本」可能是两个不同的产物，而没人会发现",
+        ci_v, rel_v
+    );
+
+    let v = &ci_v[0];
+    let parts: Vec<&str> = v.split('.').collect();
+    assert_eq!(
+        parts.len(),
+        3,
+        "Node 版本写的是 {v:?} 而不是 x.y.z —— 浮动 major 会让 CI 与发版 \
+         各自解析到不同的工具链（20 这一档还已经被 Actions 弃用）"
+    );
+    let major: u32 = parts[0]
+        .parse()
+        .unwrap_or_else(|_| panic!("Node 版本 {v:?} 的 major 解析不出数字"));
+    assert!(
+        major >= 22,
+        "Node {v} 低于 vite 6 的 engines 下限（^18 || ^20 || >=22），\
+         而 18/20 都不该再用（20 已被 Actions 弃用）"
     );
 }
 
@@ -1064,14 +1125,56 @@ fn android_download_url_must_be_allowlisted_on_every_hop() {
     );
 
     // 下载走的是带白名单的那条路径
-    let download = kotlin_fn_body(&checker, "fun download(");
+    //
+    // 白名单在 `private fun tryDownload(` 里（`download` 是"Gitee 失败就换
+    // GitHub"的编排层，它自己不碰网络）。所以这条断言必须指向真正发起
+    // 请求的那个函数 —— 指向编排层会变成"检查一个没有网络代码的函数"。
+    let download = kotlin_fn_body(&checker, "private fun tryDownload(");
     assert!(
         download.contains("enforceAllowlist = true"),
-        "download 没有开启白名单校验 —— 远端 JSON 里的任意 URL 都会被下载"
+        "tryDownload 没有开启白名单校验 —— 远端 JSON 里的任意 URL 都会被下载"
     );
     assert!(
         checker.contains("if (!isTrustedDownloadUrl(release.downloadUrl))"),
-        "download 开头没有先拒掉不受信任的地址"
+        "tryDownload 开头没有先拒掉不受信任的地址"
+    );
+}
+
+/// Gitee 附件被清理后必须能改走 GitHub（安卓端）。
+///
+/// 与桌面端 `gitee_asset_failure_must_fall_back_to_github` 同一个状态：
+/// 镜像只保留"当前 + 上一版"的附件，客户端却优先走 Gitee。没有回退时，
+/// 手机端「重试下载」只会一遍遍命中 404，而下载页同样在 Gitee。
+#[test]
+fn android_download_must_fall_back_to_github() {
+    let checker = update_checker_src();
+    let activity = main_activity_src();
+
+    let download = kotlin_fn_body(&checker, "fun download(");
+    assert!(
+        download.contains("isGiteeHost(release.downloadUrl)"),
+        "download 没有区分 Gitee 与 GitHub —— 回退会变成双向互踢"
+    );
+    assert!(
+        download.contains("GITHUB_LATEST_API") && download.contains("readLatest("),
+        "download 失败后没有重新查 GitHub 的 latest —— 只是把同一个地址再试一遍"
+    );
+    assert!(
+        download.contains("tryDownload(context, alt,"),
+        "download 没有用 GitHub 的结论重试下载"
+    );
+
+    let host = kotlin_fn_body(&checker, "private fun isGiteeHost(");
+    assert!(
+        host.contains("host == \"gitee.com\"") && host.contains("endsWith(\".gitee.com\")"),
+        "isGiteeHost 必须按主机名精确判定 —— endsWith(\"gitee.com\") 会让 evilgitee.com 走进回退"
+    );
+
+    // 回退成功时界面必须写**实际下载的版本**，不能继续用旧的 Gitee 结论。
+    assert!(
+        activity.contains("pendingRelease = ok.release"),
+        "MainActivity 没有把「实际下载到的版本」写回 pendingRelease —— \
+         回退到 GitHub 后界面会写着旧版本号"
     );
 }
 
@@ -2063,7 +2166,9 @@ fn local_package_must_not_impersonate_a_check_result() {
     let check_at = updater
         .find("pub async fn check_and_download(")
         .expect("找不到 check_and_download");
-    let check_body: String = updater[check_at..].chars().take(9000).collect();
+    // 窗口必须覆盖到**下载失败**分支（函数里最后一个终态），
+    // 否则下面关于 `pending_path` 的断言会在窗口外空跑。
+    let check_body: String = updater[check_at..].chars().take(16000).collect();
     let network_at = check_body
         .find("self.check_for_update()")
         .expect("check_and_download 没有调用 check_for_update —— 检查更新不联网?");
@@ -2121,6 +2226,109 @@ fn local_package_must_not_impersonate_a_check_result() {
     assert!(
         app.contains("updateStatus.phase === 'failed' && updateStatus.pendingPath"),
         "失败态下没有渲染「安装已下载的版本」按钮 —— 后端说可以装，界面却不给入口"
+    );
+
+    // 7) 但那个入口**只能**指向"这一轮还在说的那个包"。
+    //
+    // `pending_path` 会跟着 `..cur.clone()` 一路继承：断网那次把本地
+    // `v0.1.23` 挂上去之后，下一轮"发现 v0.1.24 → 下载失败"的快照里
+    // 它**仍然在**，于是界面同时写着"发现 v0.1.24，但下载失败"和
+    // 「安装已下载的版本」—— 点下去装的是 v0.1.23。这正是本条守卫
+    // 要防的"缓存冒充结论"，只是换了条路回来。
+    let dl_at = check_body
+        .find("phase: UpdatePhase::Downloading")
+        .expect("找不到「正在下载」的快照");
+    let dl_branch: String = check_body[dl_at..].chars().take(900).collect();
+    assert!(
+        dl_branch.contains("pending_path: String::new()"),
+        "进入下载态时必须清掉上一轮的 pending_path —— \
+         否则下载失败后界面会给出「安装已下载的版本」，而那是**别的版本**的旧包"
+    );
+
+    let fail_at = check_body
+        .find("但下载失败")
+        .expect("找不到下载失败分支（窗口太小?）");
+    let fail_branch: String = check_body[fail_at..].chars().take(800).collect();
+    assert!(
+        fail_branch.contains("pending_path: String::new()"),
+        "下载失败态必须清掉 pending_path —— 本地同版本的包在上面就复用返回了，\
+         走到这里说明盘上那份是**旧版本**，不能让界面把它当成这次更新的安装入口"
+    );
+}
+
+/// Gitee 附件被清理之后必须能改走 GitHub，而不是原地重试到天荒地老。
+///
+/// ## 这条守卫对应的状态会**长期存在**，不是偶发
+///
+/// `release.yml` 的镜像同步只保留"当前 + 上一版"的附件（Gitee 免费仓库的
+/// 附件**总配额**是 1 GB），而客户端是 **Gitee 优先**的。于是"昨天还能下、
+/// 今天 404"是常态：Release JSON 里那个附件条目还在（或被 CDN 缓存），
+/// 文件本身已经被清理。
+///
+/// 没有回退时的表现：界面报「发现新版本 X，但下载失败: HTTP 404」，
+/// 后台每 3 分钟重试、7 次后熔断到 12 小时，下一次还是同一个 404。
+/// 用户唯一的出路是自己想起来去下载页 —— 而那个页面在 Gitee，
+/// 附件同样没了。所以"下载失败"必须**换通道**，不能只是重试。
+#[test]
+fn gitee_asset_failure_must_fall_back_to_github() {
+    let updater = updater_src();
+
+    assert!(
+        updater.contains("async fn download_with_fallback("),
+        "缺少 download_with_fallback —— Gitee 附件被清理后只能原地重试同一个 404"
+    );
+
+    // 主流程必须走带回退的那条路径，而不是直接调 download。
+    let start = updater
+        .find("pub async fn check_and_download(")
+        .expect("找不到 check_and_download");
+    let rest = &updater[start..];
+    let end = rest
+        .find("\n    /// 依次尝试")
+        .unwrap_or_else(|| panic!("check_and_download 之后找不到 check_for_update，守卫需重写"));
+    let body = &rest[..end];
+    assert!(
+        body.contains("download_with_fallback(&release)"),
+        "check_and_download 没有走 download_with_fallback —— \
+         Gitee 404 时不会改问 GitHub，用户停在旧版本且界面看不出原因"
+    );
+    assert!(
+        !body.contains("self.download(&release)"),
+        "check_and_download 又直接调 download 了 —— 绕开了回退路径"
+    );
+
+    // 回退本身的三条规则
+    let fb_at = updater
+        .find("async fn download_with_fallback(")
+        .expect("找不到 download_with_fallback");
+    let fb: String = updater[fb_at..].chars().take(3200).collect();
+    assert!(
+        fb.contains("is_gitee_host(&release.download_url)"),
+        "回退必须只针对 **Gitee** 地址 —— 反向回退（GitHub 失败去问镜像）只会多绕一圈"
+    );
+    assert!(
+        fb.contains("try_github_api()"),
+        "回退必须真的去查 GitHub 的 latest —— 否则只是把同一个地址再试一遍"
+    );
+    assert!(
+        !fb.contains("try_gitee_api()"),
+        "回退里不得再问 Gitee：这里正是因为 Gitee 的附件没了才回退的"
+    );
+    assert!(
+        fb.contains("Ok((path, alt))"),
+        "回退成功时必须把**实际下载的版本**交回调用方 —— \
+         否则界面写着 A 版本、盘上却是 B 版本"
+    );
+
+    // 主机判定必须精确，不能是 `contains("gitee")`
+    let hz_at = updater
+        .find("fn is_gitee_host(")
+        .expect("缺少 is_gitee_host");
+    let hz: String = updater[hz_at..].chars().take(700).collect();
+    assert!(
+        hz.contains("host.ends_with(\".gitee.com\")") && hz.contains("host == \"gitee.com\""),
+        "is_gitee_host 必须按**主机名**精确判定 —— \
+         `contains(\"gitee\")` 会让 evilgitee.com 也走进回退"
     );
 }
 

@@ -514,6 +514,11 @@ impl UpdateService {
                 self.publish_from(|cur| UpdateStatus {
                     phase: UpdatePhase::UpToDate,
                     message: format!("当前已是最新版本 v{}", current_version()),
+                    // 本地那份包若比当前版本新, 说明它来自**别的**通道或上一轮
+                    // 的结论；"已是最新"是这一轮的结论, 不能同时挂着一个
+                    // 可安装的旧包入口。文件本身仍留在 pending 里, 断网时
+                    // 会由失败分支重新给出。
+                    pending_path: String::new(),
                     busy: false,
                     ..cur.clone()
                 })
@@ -562,19 +567,26 @@ impl UpdateService {
                     message: format!("发现新版本 {tag}，正在下载"),
                     latest_version: version,
                     tag_name: tag.clone(),
+                    // 上一轮的 `pending_path` 可能指着**另一个版本**的旧包
+                    // （检查失败时会把本地包挂上去）。带着它进入下载态，
+                    // 一旦下载失败，界面就会渲染「安装已下载的版本」——
+                    // 而那个版本并不是这一轮检查的结论。见 `download` 失败分支。
+                    pending_path: String::new(),
+                    bytes_received: 0,
+                    bytes_total: 0,
                     busy: true,
                     ..cur.clone()
                 })
                 .await;
 
-                match self.download(&release).await {
-                    Ok(path) => {
+                match self.download_with_fallback(&release).await {
+                    Ok((path, used)) => {
                         self.reset_failures().await;
                         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                         let mut p = self.pending.lock().await;
                         *p = Some(PendingUpdate {
-                            version: release.version.clone(),
-                            tag_name: release.tag_name.clone(),
+                            version: used.version.clone(),
+                            tag_name: used.tag_name.clone(),
                             local_path: path.clone(),
                         });
                         drop(p);
@@ -582,9 +594,9 @@ impl UpdateService {
 
                         self.publish_from(|cur| UpdateStatus {
                             phase: UpdatePhase::Ready,
-                            message: format!("新版本 {} 已下载就绪", release.tag_name),
-                            latest_version: release.version.clone(),
-                            tag_name: release.tag_name.clone(),
+                            message: format!("新版本 {} 已下载就绪", used.tag_name),
+                            latest_version: used.version.clone(),
+                            tag_name: used.tag_name.clone(),
                             pending_path: path.to_string_lossy().to_string(),
                             bytes_received: size,
                             bytes_total: size,
@@ -601,6 +613,9 @@ impl UpdateService {
                             message: format!("发现新版本 {tag}，但下载失败: {e}。可在设置页用浏览器手动下载。"),
                             latest_version: release.version,
                             tag_name: tag,
+                            // 本地那份包一定是**别的版本**（同版本早在上面就
+                            // 复用返回了），不能让它冒充这次更新的安装入口。
+                            pending_path: String::new(),
                             busy: false,
                             ..cur.clone()
                         })
@@ -963,6 +978,65 @@ impl UpdateService {
 
         tracing::info!("更新已下载: {}", dest.display());
         Ok(dest)
+    }
+
+    /// 下载刚发现的更新包；**Gitee 附件失效时改走 GitHub**。
+    ///
+    /// 返回"实际落盘的包"与"它是哪个版本" —— 回退成功时版本来自 GitHub，
+    /// 而不是原来那个 Gitee 结论。调用方必须用它来发布 `Ready`，
+    /// 否则界面会写着 A 版本、盘上却是 B 版本。
+    ///
+    /// ## 为什么下载失败之后还要再问一次别的通道
+    ///
+    /// 客户端是 **Gitee 优先**的，而 `release.yml` 的镜像同步会用
+    /// "只保留当前与上一版"的规则清掉旧 release 的附件（1 GB 配额）。
+    /// 于是存在一种**会长期存在**的真实状态：Release JSON 里那个附件还在，
+    /// 文件本身已经被清理 —— 下载返回 404。
+    ///
+    /// 此时只报"下载失败"的话，用户会停在旧版本：每 12 小时重试一次、
+    /// 每次都命中同一个 404，界面上看不出"换个通道还能装"。
+    /// GitHub 是发版的**源头**，附件不受 Gitee 配额影响，所以失败后
+    /// 直接去问它。
+    ///
+    /// 只在 **Gitee** 地址上回退：反方向（GitHub 失败去问 Gitee）没有意义，
+    /// 镜像只会比源头更旧，而且会让"两个通道互相踢皮球"多绕一圈。
+    async fn download_with_fallback(
+        &self,
+        release: &ReleaseInfo,
+    ) -> Result<(PathBuf, ReleaseInfo), String> {
+        let first = match self.download(release).await {
+            Ok(path) => return Ok((path, release.clone())),
+            Err(e) => e,
+        };
+        if !is_gitee_host(&release.download_url) {
+            return Err(first);
+        }
+
+        tracing::warn!("Gitee 附件下载失败 ({first})，改用 GitHub 复核并重试");
+        self.publish_from(|cur| UpdateStatus {
+            phase: UpdatePhase::Downloading,
+            message: "Gitee 附件不可用，正在改用 GitHub…".into(),
+            pending_path: String::new(),
+            bytes_received: 0,
+            bytes_total: 0,
+            busy: true,
+            ..cur.clone()
+        })
+        .await;
+
+        match self.try_github_api().await {
+            Ok(Some(alt)) => match self.download(&alt).await {
+                Ok(path) => {
+                    tracing::info!("已从 GitHub 取得 {} 的更新包: {}", alt.tag_name, path.display());
+                    Ok((path, alt))
+                }
+                Err(e) => Err(format!("{first}；GitHub 回退也失败: {e}")),
+            },
+            Ok(None) => Err(format!(
+                "{first}；GitHub 上也没有可用的新版本。可稍后重试，或前往 {GITEE_RELEASES_PAGE}"
+            )),
+            Err(e) => Err(format!("{first}；GitHub 回退失败: {e}")),
+        }
     }
 
     /// 应用已下载的更新: 换名接力 → 退出 → 下次启动完成替换。
@@ -1651,6 +1725,21 @@ fn pick_asset(assets: &[AssetDto]) -> Option<&AssetDto> {
         .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
 }
 
+/// 下载地址是否落在 **Gitee**（决定"下载失败后要不要改问 GitHub"）。
+///
+/// 只认 `gitee.com` 与其子域 —— 回退是**单向**的：Gitee 是镜像，可能落后
+/// 或附件已被配额清理；GitHub 是发版源头。反过来问没有意义。
+fn is_gitee_host(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "gitee.com" || host.ends_with(".gitee.com")
+}
+
 /// 只放行官方域名。
 ///
 /// 这是**安全边界**: 下载 URL 完全来自远端 JSON, 若不校验主机名,
@@ -1936,6 +2025,36 @@ mod tests {
         // 非 http 协议一律拒绝(file:// 会变成任意本地执行入口)
         assert!(!is_trusted_download_url("file:///C:/Windows/System32/cmd.exe"));
         assert!(!is_trusted_download_url("javascript:alert(1)"));
+    }
+
+    /// Gitee 与 GitHub 的区分：决定"下载失败后要不要改问 GitHub"。
+    ///
+    /// 判错方向的两种后果都不小：
+    /// - 把 GitHub 地址判成 Gitee ⇒ 源头失败还会再去问镜像（多绕一圈，永不成事）；
+    /// - 把 Gitee 地址判成 GitHub ⇒ 附件被配额清理后**没有回退**，
+    ///   用户每 12 小时命中一次 404，停在旧版本且毫无提示。
+    #[test]
+    fn gitee_host_detection_is_precise() {
+        for url in [
+            "https://gitee.com/huaxudong/feisuo/releases/download/v1/Feisuo-win-x64.exe",
+            "https://gitee.com/huaxudong/feisuo/attach_files/3417476/download/Feisuo-win-x64.exe",
+            "https://foruda.gitee.com/attach_file/1792243452011646866/x.exe?token=a",
+            "https://GITEE.com./x.exe",
+        ] {
+            assert!(is_gitee_host(url), "应识别为 Gitee: {url}");
+        }
+        for url in [
+            "https://github.com/soldier-cv/feisuo/releases/download/v1/Feisuo-win-x64.exe",
+            "https://release-assets.githubusercontent.com/x/y/z.exe",
+            "https://objects.githubusercontent.com/x.exe",
+            // 仿冒主机名
+            "https://evilgitee.com/x.exe",
+            "https://gitee.com.evil.com/x.exe",
+            "not a url",
+            "",
+        ] {
+            assert!(!is_gitee_host(url), "不应识别为 Gitee: {url}");
+        }
     }
 
     #[test]

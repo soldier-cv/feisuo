@@ -116,6 +116,18 @@ planet / root 节点就是中继，只不过是用别人的，飞梭自己不建
 > 项目里原先的 `build.ps1` / `mobile/android/build-native.ps1` 已按用户要求删除，
 > 改为手动执行下面的命令。
 
+### 工具链版本（CI 与本机应当一致）
+
+| 组件 | 版本 | 为什么是这个版本 |
+| --- | --- | --- |
+| Node.js | **26.14.0**（Active LTS） | Node 20 已被 GitHub Actions 弃用；vite 6 的 `engines` 是 `^18 \|\| ^20 \|\| >=22`，26 落在 `>=22` 内 |
+| pnpm | **9.15.0** | 与 `ui/pnpm-lock.yaml` 的 `lockfileVersion: 9.0` 配套，浮动 major 会导致 `--frozen-lockfile` 失败 |
+| Rust | `stable`（CI 用 `dtolnay/rust-toolchain@stable`） | 工作区 `edition = "2021"`，版本号只有一个来源：`Cargo.toml` |
+| Android | compileSdk 36 / targetSdk 35 / minSdk 26，NDK 30.0.16248370，JDK 21 | NDK 写死是为了让 `.so` 可复现 |
+
+两个版本号在 `.github/workflows/ci.yml` 与 `release.yml` 里必须**完全一致**，
+`update_guard` 会把这件事变成测试失败（`pnpm_version_...` / `node_version_...`）。
+
 ### Windows 桌面端（安装版与绿色版）
 
 ```powershell
@@ -415,6 +427,11 @@ $env:FEISUO_KEY_PASSWORD = "..."
   会让所有在线用户永远解析不到附件 —— 表现是"永远提示已是最新"。
   `update_guard::current_version_must_come_from_cargo_pkg` 会拦本地漂移，
   但**拦不住远端改名**，那只能靠发版流程守。
+- **Gitee 附件被配额清理后仍然能更新**：`release.yml` 只保留当前与上一版的
+  附件（免费仓库的附件总配额是 1 GB），所以"昨天能下、今天 404"是一种
+  **会长期存在**的状态。下载在 Gitee 上失败时，客户端会自动改问 **GitHub**
+  （发版源头，附件不受配额影响），并把界面上的版本号切成**实际下载到的那个**。
+  两端同构：`updater.rs::download_with_fallback` / `UpdateChecker.download`。
 - 仓库地址硬编码在四处：`.github/workflows/sync-gitee.yml`（分支/Tag 镜像）、
   `.github/workflows/release.yml`（Release 与附件）、
   `desktop/src-tauri/src/updater.rs`（桌面端检查更新）、

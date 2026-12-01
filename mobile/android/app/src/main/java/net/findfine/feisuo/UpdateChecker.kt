@@ -104,7 +104,14 @@ object UpdateChecker {
 
     /** 下载结果。刻意不用 `kotlin.Result`：它作为公开返回类型有额外限制。 */
     sealed class DownloadResult {
-        data class Ok(val file: File) : DownloadResult()
+        /**
+         * @param release **实际**下载到的那个版本。
+         *
+         * 不能拿调用方手里那份 `ReleaseInfo` 代替：Gitee 附件被清掉时
+         * 会回退到 GitHub（见 [download]），回退成功时版本来自 GitHub。
+         * 界面若还写着旧的 Gitee 结论，就成了"写着 A 版本、装的是 B"。
+         */
+        data class Ok(val file: File, val release: ReleaseInfo) : DownloadResult()
         data class Failed(val message: String) : DownloadResult()
     }
 
@@ -256,6 +263,52 @@ object UpdateChecker {
     // ==================================================================
 
     /**
+     * 下载安装包；**Gitee 附件失效时改走 GitHub**。
+     *
+     * ## 为什么失败之后还要再问一次别的通道
+     *
+     * `release.yml` 的镜像同步只保留"当前 + 上一版"的附件（Gitee 免费仓库的
+     * 附件总配额是 1 GB），而本端是 **Gitee 优先**的。于是"昨天还能下、
+     * 今天 404"是一种会**长期存在**的状态：Release JSON 里的附件条目还在
+     * （或被 CDN 缓存），文件本身已经被清理。
+     *
+     * 不回退的话，用户点「重试下载」只会一遍遍命中同一个 404，而界面上
+     * 没有任何"换个通道还能装"的出路 —— 下载页在 Gitee，附件同样没了。
+     * GitHub 是发版的**源头**，附件不受 Gitee 配额影响。
+     *
+     * 只在 **Gitee** 地址上回退：反方向（GitHub 失败去问镜像）没有意义，
+     * 镜像只会比源头更旧。
+     */
+    fun download(
+        context: Context,
+        release: ReleaseInfo,
+        onProgress: (received: Long, total: Long) -> Unit
+    ): DownloadResult {
+        val first = tryDownload(context, release, onProgress)
+        if (first is DownloadResult.Ok) return first
+        val failure = first as DownloadResult.Failed
+        if (!isGiteeHost(release.downloadUrl)) return first
+
+        Log.w(TAG, "Gitee 附件下载失败（${failure.message}），改用 GitHub 复核")
+        val alt = (readLatest(
+            GITHUB_LATEST_API,
+            API_TIMEOUT_MS,
+            "GitHub 回退",
+            BuildConfig.VERSION_NAME
+        ) as? CheckResult.Newer)?.release ?: run {
+            Log.w(TAG, "GitHub 回退没有可用版本，保留原失败结论")
+            return first
+        }
+
+        Log.i(TAG, "改用 GitHub 的 ${alt.tagName} 重试下载")
+        return when (val second = tryDownload(context, alt, onProgress)) {
+            is DownloadResult.Ok -> second
+            is DownloadResult.Failed ->
+                DownloadResult.Failed("${failure.message}；GitHub 回退也失败：${second.message}")
+        }
+    }
+
+    /**
      * 流式下载先写同目录的 `.part` 文件，完整落盘后再改名为 `.apk`。
      *
      * （这里刻意不写通配符路径：Kotlin 的块注释是**可嵌套**的，
@@ -267,7 +320,7 @@ object UpdateChecker {
      *
      * @param onProgress 在**后台线程**回调（调用方自行切换线程），按 250ms 节流。
      */
-    fun download(
+    private fun tryDownload(
         context: Context,
         release: ReleaseInfo,
         onProgress: (received: Long, total: Long) -> Unit
@@ -284,7 +337,7 @@ object UpdateChecker {
             (release.assetSize <= 0 || dest.length() == release.assetSize)
         ) {
             Log.i(TAG, "复用已下载的更新包：${dest.absolutePath}")
-            return DownloadResult.Ok(dest)
+            return DownloadResult.Ok(dest, release)
         }
 
         val res = openFollowing(release.downloadUrl, DOWNLOAD_HEADERS_TIMEOUT_MS, enforceAllowlist = true)
@@ -352,7 +405,7 @@ object UpdateChecker {
         }
         Log.i(TAG, "更新包已下载：${dest.absolutePath}（$received 字节）")
         onProgress(received, received)
-        return DownloadResult.Ok(dest)
+        return DownloadResult.Ok(dest, release)
     }
 
     /** 清掉缓存目录里的旧安装包（安装失败重试时不必留着几百 MB）。 */
@@ -400,6 +453,22 @@ object UpdateChecker {
      * `https://evil.com\@gitee.com/`（反斜杠在 URL 里是分隔符）、
      * 端口、尾部点这些写法都能骗过手写切分。
      */
+    /**
+     * 下载地址是否落在 **Gitee**（决定"下载失败后要不要改问 GitHub"）。
+     *
+     * 只认 `gitee.com` 与其子域。回退是**单向**的：Gitee 是镜像，可能落后
+     * 或附件已被配额清理；GitHub 是发版源头。反过来问没有意义。
+     */
+    private fun isGiteeHost(url: String): Boolean {
+        val host = try {
+            URI(url).host?.trimEnd('.')?.lowercase()
+        } catch (e: Exception) {
+            null
+        } ?: return false
+        if (host.isEmpty()) return false
+        return host == "gitee.com" || host.endsWith(".gitee.com")
+    }
+
     fun isTrustedDownloadUrl(url: String): Boolean {
         val parsed = try {
             URI(url)

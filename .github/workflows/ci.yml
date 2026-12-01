@@ -62,9 +62,17 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          # vite 6 要求 Node ^18.0.0 || ^20.0.0 || >=22.0.0。
-          # 20 是这个区间里最稳的一档；升到 22+ 之前先在这里确认一遍。
-          node-version: 20
+          # ⚠️ Node 20 已被 GitHub Actions 弃用（runner 会打 deprecation 警告，
+          # 之后直接不再提供）；这里改用当前 **Active LTS = Node 26.14.0**。
+          #
+          # vite 6 的 engines 是 `^18.0.0 || ^20.0.0 || >=22.0.0`，26 落在
+          # `>=22` 区间内。本机实测（Node 26.14.0 + pnpm 9.15.0 +
+          # vite 6.4.3）：`pnpm install --frozen-lockfile` 与 `pnpm build`
+          # （vue-tsc + vite）都通过，不需要降级任何依赖。
+          #
+          # 锁**具体版本**而不是 `26`：发版产物要可复现，浮动 minor 会让
+          # "昨天绿的"和"今天绿的"不是同一个工具链。与 release.yml 必须一致。
+          node-version: '26.14.0'
           cache: pnpm
           cache-dependency-path: ui/pnpm-lock.yaml
 

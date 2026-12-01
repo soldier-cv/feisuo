@@ -55,7 +55,10 @@ jobs:
         with:
           # 必须与 ci.yml 一致 —— 否则"CI 绿的版本"和"发版构建的版本"
           # 可能是两个不同的产物，而没人会发现。
-          node-version: 20
+          #
+          # Node 20 已被 Actions 弃用；这里用当前 Active LTS 26.14.0，
+          # 满足 vite 6 的 `>=22` 约束（本机实测 install/build 均通过）。
+          node-version: '26.14.0'
           cache: pnpm
           cache-dependency-path: ui/pnpm-lock.yaml
 
@@ -593,7 +596,7 @@ jobs:
             try {
               $queryUrl = "$releasesUrl/tags/$tag`?access_token=$token"
               Write-Host "正在查询已有 Release: $queryUrl"
-              $existing = Invoke-RestMethod -Uri $queryUrl -Method Get
+              $existing = Invoke-RestMethod -Uri $queryUrl -Method Get -TimeoutSec 30
               if ($existing -and $existing.id) {
                 $releaseId = $existing.id
                 Write-Host "找到已有 Gitee Release ID: $releaseId，正在更新版本说明..."
@@ -625,22 +628,33 @@ jobs:
             # 验证失败：文件大小已超出仓库附件配额：1 GB"。
             # 上传当前版本之前，先删掉旧 release 的附件；只保留当前 tag
             # 和上一个版本（便于回滚），更早的交给 GitHub 永久保存。
+            # ⚠️ PowerShell 7 的 `Invoke-RestMethod` 默认**没有**超时（-TimeoutSec 0
+            # = 无限等待）。这一步是 continue-on-error，一条卡死的 TLS 连接不会
+            # 报错，只会把整个 job 挂到 GitHub 的 6 小时上限才取消 —— 期间
+            # 发版页面一直显示"进行中"。所以每个 REST 调用都显式给 30 秒。
             try {
-              $allReleases = Invoke-RestMethod -Uri "$releasesUrl`?access_token=$token&per_page=100" -Method Get
+              $allReleases = Invoke-RestMethod -Uri "$releasesUrl`?access_token=$token&per_page=100" -Method Get -TimeoutSec 30
               $sorted = @($allReleases | Sort-Object id -Descending)
               $keepIds = @($releaseId)
               if ($sorted.Count -gt 1) { $keepIds += $sorted[1].id }
               $freed = 0
               foreach ($rel in $sorted) {
                 if ($keepIds -contains $rel.id) { continue }
-                $oldAttaches = Invoke-RestMethod -Uri "$releasesUrl/$($rel.id)/attach_files`?access_token=$token" -Method Get
+                $oldAttaches = Invoke-RestMethod -Uri "$releasesUrl/$($rel.id)/attach_files`?access_token=$token" -Method Get -TimeoutSec 30
                 foreach ($att in @($oldAttaches)) {
                   # Gitee 自动生成的源码 zip/tar.gz 也会出现在 assets 列表里，
                   # 但它们没有 attach_files 的 id，删不掉也不该删。跳过，
                   # 否则整段清理会因为一次 404 直接中断。
                   if (-not $att.id) { continue }
-                  Invoke-RestMethod -Uri "$releasesUrl/$($rel.id)/attach_files/$($att.id)`?access_token=$token" -Method Delete
-                  $freed++
+                  # 单个附件删不掉（403/404/已被别处清掉）不能让整段清理中断：
+                  # 外层 catch 一兜，后面的旧附件就不再尝试，配额仍然占着，
+                  # 而症状会变成"上传时提示配额已满"——看不出是清理先失败了。
+                  try {
+                    Invoke-RestMethod -Uri "$releasesUrl/$($rel.id)/attach_files/$($att.id)`?access_token=$token" -Method Delete -TimeoutSec 30
+                    $freed++
+                  } catch {
+                    Write-Warning "删除旧附件失败（仍继续清理其余）：$($att.name) — $($_.Exception.Message)"
+                  }
                 }
               }
               Write-Host "Gitee 旧附件清理完成：删除 $freed 个，释放仓库附件配额"
@@ -654,11 +668,11 @@ jobs:
               # 检查并清理同名旧附件（防止 400 冲突）
               try {
                 Write-Host "检查 Release (ID: $releaseId) 是否已存在同名附件 $fileName ..."
-                $existingAttaches = Invoke-RestMethod -Uri "$attachUrl`?access_token=$token" -Method Get
+                $existingAttaches = Invoke-RestMethod -Uri "$attachUrl`?access_token=$token" -Method Get -TimeoutSec 30
                 foreach ($att in @($existingAttaches)) {
                   if ($att.name -eq $fileName) {
                     Write-Host "发现已有同名附件 (ID: $($att.id))，正在清理以便重新上传..."
-                    Invoke-RestMethod -Uri "$attachUrl/$($att.id)`?access_token=$token" -Method Delete
+                    Invoke-RestMethod -Uri "$attachUrl/$($att.id)`?access_token=$token" -Method Delete -TimeoutSec 30
                     Write-Host "旧附件删除成功: $fileName"
                   }
                 }
