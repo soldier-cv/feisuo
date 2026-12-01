@@ -635,6 +635,10 @@ jobs:
                 if ($keepIds -contains $rel.id) { continue }
                 $oldAttaches = Invoke-RestMethod -Uri "$releasesUrl/$($rel.id)/attach_files`?access_token=$token" -Method Get
                 foreach ($att in @($oldAttaches)) {
+                  # Gitee 自动生成的源码 zip/tar.gz 也会出现在 assets 列表里，
+                  # 但它们没有 attach_files 的 id，删不掉也不该删。跳过，
+                  # 否则整段清理会因为一次 404 直接中断。
+                  if (-not $att.id) { continue }
                   Invoke-RestMethod -Uri "$releasesUrl/$($rel.id)/attach_files/$($att.id)`?access_token=$token" -Method Delete
                   $freed++
                 }
