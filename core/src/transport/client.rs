@@ -485,6 +485,18 @@ impl TransferClient {
         let max_retries = 3;
         let mut last_err = None;
 
+        // transfer_id 必须在这一层算**一次**，然后贯穿重试、恢复事件与终态。
+        //
+        // 此前它只在 `_inner` 里算，而外层两处 `emit_terminal` 传的是空串：
+        // 手机发大文件时 Wi-Fi 漫游导致重试耗尽，进度事件用的是哈希 id、
+        // 终态却用 `""` —— 宿主的活跃传输集合永远删不掉那条 id，唤醒锁
+        // 一直挂到硬上限，待命也再也不生效。`resume_key` 为空时更糟：
+        // `_inner` 每次重试都生成新 UUID，断点续传同样失效。
+        let transfer_id = match resume_key.clone() {
+            Some(k) if !k.trim().is_empty() => k.trim().to_string(),
+            _ => uuid::Uuid::new_v4().to_string(),
+        };
+
         for attempt in 0..=max_retries {
             if attempt > 0 {
                 // 如果用户在本机点了取消，立刻中止重试
@@ -494,7 +506,7 @@ impl TransferClient {
                         bytes_sent: 0,
                     };
                     self.emit_terminal(
-                        "",
+                        &transfer_id,
                         target_device_id,
                         target_device_name,
                         &first_file_name,
@@ -514,7 +526,7 @@ impl TransferClient {
                 );
                 // 广播一个正在自动恢复的状态，通知 UI
                 let _ = self.progress_tx.send(TransferProgress {
-                    transfer_id: resume_key.clone().unwrap_or_default(),
+                    transfer_id: transfer_id.clone(),
                     direction: TransferDirection::Send,
                     peer_device_id: target_device_id.to_string(),
                     peer_device_name: target_device_name.to_string(),
@@ -538,8 +550,8 @@ impl TransferClient {
                     target_device_name,
                     items.clone(),
                     grant_code,
-                    resume_key.clone(),
                     dest_sub_path,
+                    transfer_id.clone(),
                 )
                 .await;
 
@@ -570,7 +582,7 @@ impl TransferClient {
             TransferStatus::Failed(err.to_string())
         };
         self.emit_terminal(
-            "",
+            &transfer_id,
             target_device_id,
             target_device_name,
             &if total_count > 1 {
@@ -585,6 +597,7 @@ impl TransferClient {
         Err(err)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_files_as_diag_full_inner(
         &self,
         target_ip: &str,
@@ -593,8 +606,8 @@ impl TransferClient {
         target_device_name: &str,
         items: Vec<(PathBuf, String)>,
         grant_code: &str,
-        resume_key: Option<String>,
         dest_sub_path: &str,
+        transfer_id: String,
     ) -> Result<SendReport> {
         // 建档: 之后每个阶段都往里打点, 失败路径也要能产出可用记录
         let mut diag = TransferDiagnostics::start(
@@ -801,19 +814,11 @@ impl TransferClient {
 
         // ## 断点续传要求 transfer_id 在重试之间**保持不变**（P1 ⑪）
         //
-        // 早先这里是 `Uuid::new_v4()`，每次发送一个全新 id。而接收端的
-        // `transfer_parts` 是按 `transfer_id` 索引的 —— 于是**续传永远
-        // 不可能触发**：新 id 在库里查不到任何记录，所有文件都会重传。
-        // 代码看起来完整，功能 100% 不生效。
-        //
-        // 正确做法：调用方给一个**稳定**的 resume_key（UI 的队列条目 id，
-        // 或"文件列表 + 各自 BLAKE3"的哈希），重试时复用它。
-        // 这样"改了内容的文件"哈希变了 ⇒ 换 key ⇒ 不会被误跳过；
-        // "同一批文件重试"哈希不变 ⇒ 同 key ⇒ 续传生效。
-        let transfer_id = match resume_key {
-            Some(k) if !k.trim().is_empty() => k.trim().to_string(),
-            _ => uuid::Uuid::new_v4().to_string(),
-        };
+        // transfer_id 由外层 `send_files_as_diag_full` 算一次后传入：
+        // 那里同时负责重试循环、恢复事件与外层终态。若这里再生成一次，
+        // `resume_key` 为空时每次重试都会换 id，续传永远失效；而且外层
+        // 终止事件会拿不到同一个 id（旧实现传空串，宿主的活跃传输集合
+        // 永远删不掉）。
         let mut manifest = TransferManifest {
             transfer_id: transfer_id.clone(),
             sender_id: self.identity.device_id.clone(),

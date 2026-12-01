@@ -74,9 +74,9 @@
 
       1. `FeisuoDaemonService` 里的 `getLaunchIntentForPackage(packageName)`
          —— 查的是**本应用自己**，自动可见；
-      2. `MainActivity.requestIgnoreBatteryOptimizations` 里的
-         `direct.resolveActivity(packageManager)` —— 查的是**系统设置**，
-         属于自动可见的系统组件。
+      2. 系统分享与安装器的 `ACTION_VIEW` —— 系统组件自动可见。
+         本项目**没有**电池优化白名单入口，`requestIgnoreBatteryOptimizations`
+         只存在于旧注释里，真实代码没有这个方法，不要照着注释去找。
 
       所以 NSD 那条 `<queries>` 已删除：**本项目根本不用 NsdManager / mDNS**。
       设备发现是自研的 UDP 组播 + 定向广播（`core/src/discovery/mod.rs` 的

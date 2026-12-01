@@ -6,8 +6,23 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.1.25"
+version = "0.1.31"
 edition = "2021"
 authors = ["xudong.hua", "Feisuo Team"]
 license = "MIT"
 repository = "https://github.com/soldier-cv/feisuo"
+
+# 发布档：移动端 libfeisuo_core.so 的体积与运行时开销都受它控制。
+#
+# - strip = "symbols"：符号表对运行毫无用处，却让 .so 多出约 1.3 MB；
+#    Android 端 CI 原本还依赖 AGP 再 strip 一次（local.properties 里没写
+#    ndk.version 时它会静默跳过），在链接期裁掉才是可靠的一道。
+# - lto = "thin"：跨 crate 内联，减少 JNI 边界与协议编解码的调用开销。
+# - codegen-units = 1：配合 LTO 提高优化密度；代价是编译更慢，只影响发布构建。
+#
+# 刻意**不设** panic = "abort"：engine_host::boot 用 catch_unwind 兜底引擎
+# 启动 panic，abort 会让那层防线彻底失效。
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1

@@ -103,6 +103,14 @@ class MainActivity : Activity() {
     /** 主线程 Handler：名册轮询与配对码倒计时都用它。 */
     private val ui = android.os.Handler(android.os.Looper.getMainLooper())
 
+    /**
+     * 单例后台执行器。名册每 5 秒读一次，旧实现每次 new Thread —— 一分钟
+     * 12 个线程，全是同样的活。复用一个单线程池后线程数与轮询频率解耦。
+     */
+    private val backgroundExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "feisuo-ui-worker").apply { isDaemon = true }
+    }
+
     /** 互传页：设备列表容器与「还没有配对设备」空态 */
     private var deviceListBody: LinearLayout? = null
     private var deviceEmptyView: TextView? = null
@@ -212,9 +220,12 @@ class MainActivity : Activity() {
         updateNotificationStatus()
 
         // 回到前台 → 退出待命：恢复全量组播发现并重新拿组播锁。
-        // App 退到后台时 onPause 会切回待命（释放锁、只单播保活），
+        // App 退到后台 / 屏幕熄灭时服务会切回待命（释放锁、只单播保活），
         // 这样长时间挂着也能让 Wi-Fi 网卡深睡，大幅降低待命耗电。
-        FeisuoDaemonService.setStandby(this, false)
+        FeisuoDaemonService.setForeground(this, true)
+        // 前台是"性能优先"场景：刚回来时开 30 秒快扫窗口（3 秒一轮），
+        // 让新电脑尽快出现在列表里。快扫只改运行时节奏，不写配置。
+        requestFastScanOnWorker(30)
 
         // 回到前台就恢复名册轮询：发现服务的设备表在后台一直在更新，
         // 界面只需要把它读出来。配对的电脑上线/下线因此是**自动**的，
@@ -244,13 +255,22 @@ class MainActivity : Activity() {
     override fun onPause() {
         // 界面不可见 → 进入待命：core 只向已配对设备单播，释放组播锁省电。
         // TCP 接收与 UDP 应答照常，电脑仍能发现并发文件过来。
-        FeisuoDaemonService.setStandby(this, true)
+        FeisuoDaemonService.setForeground(this, false)
 
         // 界面不可见时停止轮询与倒计时：后台常驻只负责收文件，
         // 没必要为一个看不见的 TextView 每秒唤醒一次。
         stopRosterPolling()
         stopLocalPinTicker()
         super.onPause()
+    }
+
+    /** 前台快扫是即时需求，但 JNI 调用仍不放主线程，避免低配机掉帧。 */
+    private fun requestFastScanOnWorker(secs: Int) {
+        if (!FeisuoRuntime.isEngineRunning()) return
+        backgroundExecutor.execute {
+            runCatching { NativeBridge.requestFastScan(secs) }
+                .onFailure { Log.w(TAG, "开启快扫失败: ${it.message}") }
+        }
     }
 
     override fun onDestroy() {
@@ -260,6 +280,7 @@ class MainActivity : Activity() {
         worker = null
         pairThread?.interrupt()
         pairThread = null
+        backgroundExecutor.shutdownNow()
         if (isFinishing) {
             stopService(Intent(this, FeisuoDaemonService::class.java))
         }
@@ -674,6 +695,8 @@ class MainActivity : Activity() {
 
     /** 切换分页：内容只留当前页可见，选中项呈现 M3 胶囊指示器与品牌色；互传页展示发送 FAB。 */
     private fun switchTab(index: Int) {
+        // 配对页是用户主动找新设备的场景：每次进入都给 15 秒快扫窗口。
+        if (index == 1) requestFastScanOnWorker(15)
         for (i in pages.indices) {
             pages[i].visibility = if (i == index) View.VISIBLE else View.GONE
         }
@@ -1186,26 +1209,40 @@ class MainActivity : Activity() {
         if (rosterBusy) return
         if (!FeisuoRuntime.isEngineRunning()) return
         rosterBusy = true
-        val t = Thread({
-            val raw = runCatching { NativeBridge.rosterJson() }.getOrDefault("[]")
-            var rows = parseRoster(raw)
-            // 名册拿不到（引擎刚起来 / 库还没读到）时退回信任库：
-            // 至少让已配对设备继续可见，而不是整页变空。
-            if (rows.isEmpty()) {
-                val trusted = runCatching { NativeBridge.trustedDevicesJson() }.getOrDefault("[]")
-                rows = parseTrusted(trusted)
+        val submitted = runCatching {
+            backgroundExecutor.execute {
+                val raw = runCatching { NativeBridge.rosterJson() }.getOrDefault("[]")
+                var rows = parseRoster(raw)
+                // 名册拿不到（引擎刚起来 / 库还没读到）时退回信任库：
+                // 至少让已配对设备继续可见，而不是整页变空。
+                if (rows.isEmpty()) {
+                    val trusted = runCatching { NativeBridge.trustedDevicesJson() }.getOrDefault("[]")
+                    rows = parseTrusted(trusted)
+                }
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) {
+                        rosterBusy = false
+                        return@runOnUiThread
+                    }
+                    rosterBusy = false
+                    // 直接比较整行（data class equals 覆盖 isPaired/trustLevel/
+                    // lastIp 等所有展示字段）。只拿 id/ip 做指纹会漏掉"配对
+                    // 成功但其它字段没变"的情况，导致互传页停在旧列表。
+                    val changed = rows != rosterRows
+                    rosterRows = rows
+                    // 配对到达检测必须每轮跑（它比较的是基线，不是渲染结果）。
+                    notifyPairingArrived(rows)
+                    if (!changed) return@runOnUiThread
+                    renderRoster(rows)
+                    renderNearby(rows)
+                }
             }
-            runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                rosterBusy = false
-                rosterRows = rows
-                notifyPairingArrived(rows)
-                renderRoster(rows)
-                renderNearby(rows)
-            }
-        }, "feisuo-roster")
-        t.isDaemon = true
-        t.start()
+        }
+        if (submitted.isFailure) {
+            // onDestroy 之后执行器会拒绝新任务；不复位会让轮询永久停摆。
+            rosterBusy = false
+            Log.w(TAG, "名册任务提交失败: ${submitted.exceptionOrNull()?.message}")
+        }
     }
 
     private fun parseRoster(json: String): List<RosterRow> = runCatching {

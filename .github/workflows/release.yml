@@ -88,6 +88,18 @@ jobs:
           }
           "ANDROID_NDK_HOME=$ndkHome" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "ANDROID_NDK_ROOT=$ndkHome" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          # AGP 只认 local.properties 里的 ndk.version 才会调用 llvm-strip。
+          # 缺了它 Gradle 仍 BUILD SUCCESSFUL，只是把带符号的 .so 原样打进
+          # APK（实测多约 1.3 MB），而且日志只有一行 warning。
+          # 用显式 UTF8 无 BOM 追加：Out-File 在 PowerShell 5.1 下会写 BOM，
+          # 而 `\uFEFFndk.version=` 会让 build.gradle.kts 的匹配静默失败，
+          # 又回到"不 strip 但 BUILD SUCCESSFUL"的老坑。
+          $localProps = Join-Path $env:GITHUB_WORKSPACE 'mobile/android/local.properties'
+          [IO.File]::AppendAllText(
+            $localProps,
+            "ndk.version=$ndkVersion`n",
+            (New-Object Text.UTF8Encoding($false))
+          )
           Write-Host "NDK: $ndkHome"
 
       # 版本号的**唯一来源**是 `Cargo.toml` 的 `CARGO_PKG_VERSION`（规则 6）。
@@ -326,7 +338,7 @@ jobs:
           FEISUO_KEY_PASSWORD: ${{ secrets.FEISUO_KEY_PASSWORD }}
         run: |
           $ver = '${{ steps.ver.outputs.version }}'
-          .\gradlew.bat assembleRelease --console=plain
+          .\gradlew.bat assembleRelease --console=plain -PfeisuoReleaseArm64Only
           if ($LASTEXITCODE -ne 0) { throw "assembleRelease 失败" }
           # 闸门 A：产物文件名带 -debugkey 即说明回退到了 debug 签名 —— 直接失败，
           # 这种包能被"装上去"但永远无法被正式版覆盖升级，等于给用户埋一个装不上的坑。

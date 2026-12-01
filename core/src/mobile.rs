@@ -179,6 +179,58 @@ pub extern "system" fn Java_net_findfine_feisuo_NativeBridge_nativeSetDiscoveryS
     }
 }
 
+/// 请求一个前台快扫窗口（性能开关，不写配置、不影响待命节奏）。
+///
+/// 对应 Kotlin: `NativeBridge.nativeRequestFastScan(secs: Int): Boolean`
+#[no_mangle]
+pub extern "system" fn Java_net_findfine_feisuo_NativeBridge_nativeRequestFastScan<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    secs: jint,
+) -> jboolean {
+    let secs = if secs < 0 { 0 } else { secs as u64 };
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        host::request_fast_scan(host::current_handle(), secs)
+    }));
+    match result {
+        Ok(Ok(())) => 1,
+        Ok(Err(e)) => {
+            host::log_error(&format!("请求快扫失败: {e}"));
+            0
+        }
+        Err(_) => {
+            host::log_error("请求快扫时发生 panic, 已在 FFI 边界拦截");
+            0
+        }
+    }
+}
+
+/// 等待传输活跃状态变化（最多 timeoutMs 毫秒），返回当前是否有活跃传输。
+///
+/// 对应 Kotlin: `NativeBridge.nativeWaitTransferActivity(timeoutMs: Int, lastActive: Boolean): Boolean`
+/// 这是阻塞调用，宿主必须放在后台线程。
+#[no_mangle]
+pub extern "system" fn Java_net_findfine_feisuo_NativeBridge_nativeWaitTransferActivity<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    timeout_ms: jint,
+    last_active: jboolean,
+) -> jboolean {
+    let ms = if timeout_ms < 0 { 0 } else { timeout_ms as u64 };
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        host::wait_transfer_activity(ms, last_active != 0)
+    }));
+    match result {
+        Ok(active) => {
+            if active { 1 } else { 0 }
+        }
+        Err(_) => {
+            host::log_error("等待传输状态时发生 panic, 已在 FFI 边界拦截");
+            0
+        }
+    }
+}
+
 /// 取下一个待审批请求 (最多等待 timeoutMs 毫秒); 没有则返回 null。
 ///
 /// 对应 Kotlin: `NativeBridge.nativeNextApproval(timeoutMs: Int): String?`

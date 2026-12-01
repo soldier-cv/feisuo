@@ -102,6 +102,13 @@ jobs:
       - name: Check CI scripts hardened for stdout encoding
         run: python scripts/check-ci-encoding.py
 
+      # 空闲态资源预算：这些退化不会报错、不会崩、UI 也正常，
+      # 只有"手机越来越烫 / 传着传着停了"这种体感，所以必须静态取证。
+      - name: Audit Android idle resource budget
+        run: |
+          python scripts/audit-android-power-budget.py
+          if ($LASTEXITCODE -ne 0) { throw "移动端待机资源预算回退, 见上方报告" }
+
       # （原先此处有两个步骤，用 `scripts/check-ps1-encoding.py`
       #   校验 build.ps1 / build-native.ps1 能否被 PowerShell 5.1 解析。
       #   那两个脚本已按用户要求删除，改为手动执行命令 —— 见 README「手动编译」。
@@ -345,6 +352,16 @@ jobs:
           # 而交叉编译是下一个步骤，所以顺序正确。
           "ANDROID_NDK_HOME=$ndkHome" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "ANDROID_NDK_ROOT=$ndkHome" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          # 让 AGP 能找到 llvm-strip；缺这一行时 Gradle 照样成功，
+          # 只是把带符号的 .so 原样塞进 APK（多约 1.3 MB）。
+          # 显式 UTF8 无 BOM：PS 5.1 的 Out-File 会带 BOM，导致
+          # build.gradle.kts 读到的键名前面多一个 \uFEFF，strip 静默失效。
+          $localProps = Join-Path $env:GITHUB_WORKSPACE 'mobile/android/local.properties'
+          [IO.File]::AppendAllText(
+            $localProps,
+            "ndk.version=$ndkVersion`n",
+            (New-Object Text.UTF8Encoding($false))
+          )
           Write-Host "NDK: $ndkHome"
 
       # 把 core 交叉编译成 arm64 的 .so。

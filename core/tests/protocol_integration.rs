@@ -1021,6 +1021,54 @@ async fn test_pair_send_receive_roundtrip() {
 }
 
 // ==============================================================
+// 1b. 待命节点仍能收到已配对设备的发送请求
+// ==============================================================
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_standby_node_still_receives_from_paired_peer() {
+    let _serial = discovery_lock();
+    // 发现服务绑不同回环地址、传输服务照旧绑 127.0.0.1。
+    let a = Node::spawn_with_bind("STBY-A", true, "127.0.0.1").await;
+    let b = Node::spawn_with_bind("STBY-B", true, "127.0.0.2").await;
+    a.engine.discovery.start().await.expect("A 启动发现");
+    b.engine.discovery.start().await.expect("B 启动发现");
+    setup_pair(&a, &b).await;
+
+    // 模拟 Android 退后台 / 锁屏：B 进待命，不再发组播/广播，
+    // 但 UDP 单播接收、Probe 应答与 TCP 42100 全部保留。
+    b.engine.discovery.set_standby(true);
+    assert!(b.engine.discovery.is_standby());
+
+    let probed = a
+        .engine
+        .probe_device("127.0.0.2")
+        .await
+        .expect("待命节点仍必须应答单播 Probe");
+    assert_eq!(probed.device_id, b.engine.identity.device_id);
+
+    let src = a.write_out("standby.bin", 512 * 1024);
+    a.engine
+        .send_files(
+            "127.0.0.1",
+            b.port(),
+            &b.engine.identity.device_id,
+            "node-STBY-B",
+            vec![src.clone()],
+        )
+        .await
+        .expect("待命节点必须能完成接收");
+
+    let landed = b.inbox().join("standby.bin");
+    assert!(landed.exists(), "待命期接收的文件未落盘");
+    assert_eq!(std::fs::read(&src).unwrap(), std::fs::read(&landed).unwrap());
+    assert!(
+        b.engine.discovery.is_standby(),
+        "接收不应擅自改掉 core 的待命标志；模式切换由宿主按前台/屏幕/传输状态决定"
+    );
+
+    cleanup(&[a, b]);
+}
+
+// ==============================================================
 // 2. 同名文件绝不覆盖 (AGENTS.md "安全落盘" 红线)
 // ==============================================================
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

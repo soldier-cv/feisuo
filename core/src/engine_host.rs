@@ -15,10 +15,12 @@
 //! @author xudong.hua,gemini
 //! @since 2026-09-30 18:40 星期三
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 
 use crate::error::FeisuoError;
 use crate::protocol::{ApprovalAction, ApprovalRequest};
+use crate::transport::{TransferProgress, TransferStatus};
 use crate::FeisuoEngine;
 
 /// 进程内引擎单例。
@@ -87,14 +89,12 @@ fn engine_for_handle(handle: i64) -> Option<Arc<FeisuoEngine>> {
 ///
 /// **关于事件接收端**（重要，不要照抄到桌面端）:
 /// `init_in` 会一并返回设备发现 / 传输进度 / 人工审批三个
-/// `broadcast::Receiver`，这里**只保留 `engine`、其余三个直接丢弃**。
-/// 后果是刻意的：
-/// - 设备发现与传输进度在移动端暂时没有 UI 消费，丢弃无影响；
+/// `broadcast::Receiver`。这里只保留 `engine`，另外两路做内部转发:
+/// - 设备发现没有 UI 消费，直接丢弃；
+/// - 传输进度交给 [`install_progress_forwarder`]，折算成"是否有活跃传输"
+///   供宿主阻塞等待，用来在传输期持有 CPU / Wi-Fi 唤醒锁；
 /// - **人工审批通道一旦没有订阅者，服务端会 fail-closed 直接拒绝**
-///   （见 `server.rs` 的审批分支）。这意味着未配对设备、以及关闭了
-///   `auto_receive` 的已配对设备，都无法向本机投递文件。
-///   已配对且 `auto_receive = true`（默认）走静默接收，不受影响。
-///   等移动端补上审批界面时，必须把 `approval` receiver 接出去。
+///   （见 `server.rs` 的审批分支）。所以这里把它转进宿主可消费的队列。
 pub fn boot(dir: &str) -> i64 {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut guard = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
@@ -145,10 +145,13 @@ pub fn boot(dir: &str) -> i64 {
 /// 泛型, 直接报 "cannot infer type of the type parameter `E`"。
 async fn boot_engine(dir: String) -> std::result::Result<Arc<FeisuoEngine>, FeisuoError> {
     let handles = FeisuoEngine::init_in(std::path::PathBuf::from(dir)).await?;
-    // 三个事件接收端在此被丢弃, 见 boot() 的说明
+    // 设备发现事件在移动端没有 UI 消费, 直接丢弃
     drop(handles.devices);
-    drop(handles.progress);
-    // approval **不能**像前两个那样直接丢弃。丢弃接收端后
+    // 传输进度不能丢: Android 宿主拿它驱动"传输期唤醒锁"。
+    // 转发器在 core 内部把每个 transfer_id 的开始/结束折算成 0/1 状态,
+    // 宿主只需要一个阻塞等待接口, 不需要订阅 256 容量的广播流。
+    install_progress_forwarder(handles.progress);
+    // approval **不能**像设备发现那样直接丢弃。丢弃接收端后
     // `approval_tx.send()` 必然返回 Err, 传输服务端就会 fail-closed
     // 拒绝所有未受信设备 —— 也就是"任何电脑都无法向本机投递文件",
     // 而宿主连"有传输在等你确认"这件事都看不到。
@@ -171,6 +174,12 @@ pub fn shutdown(handle: i64) {
             // stop() 只置关闭信号, 不会阻塞, 因此在已关闭的 runtime 上也安全
             slot.engine.stop();
         }
+        // 引擎停了但传输状态没清的话，宿主的唤醒锁会一直挂着 ——
+        // 那正是"点了停止，手机还在发烫"的来源。
+        if let Ok(mut ids) = ACTIVE_TRANSFERS.lock() {
+            ids.clear();
+        }
+        TRANSFER_CV.notify_all();
     }));
 }
 
@@ -271,6 +280,19 @@ pub fn set_discovery_standby(handle: i64, standby: bool) -> std::result::Result<
     Ok(())
 }
 
+/// 前台"快扫窗口": 在 `secs` 秒内用最快档发发现信标，之后自动回到配置值。
+///
+/// 这是性能开关而不是省电开关 —— 用户刚打开 App、或站在配对页上时，
+/// "新设备多久能出现"比这几秒的电量重要得多。它只改运行时状态，
+/// **不写 config.json**，因此不会污染待机节奏，也不会被同步到桌面端。
+pub fn request_fast_scan(handle: i64, secs: u64) -> std::result::Result<(), String> {
+    let Some(engine) = engine_for_handle(handle) else {
+        return Err("引擎未启动".to_string());
+    };
+    engine.discovery.request_fast_scan(secs);
+    Ok(())
+}
+
 /// 强制清空单例, 让同一进程内可以反复测启动/停止。
 ///
 /// **仅供集成测试使用。** 用 `#[doc(hidden)]` 而不是 `#[cfg(test)]`:
@@ -284,6 +306,11 @@ pub fn reset_for_test() {
     if let Some(slot) = guard.take() {
         slot.engine.stop();
     }
+    // 与 shutdown 一致：不清的话，来回重启的测试会把残留 id 带到下一个引擎。
+    if let Ok(mut ids) = ACTIVE_TRANSFERS.lock() {
+        ids.clear();
+    }
+    TRANSFER_CV.notify_all();
 }
 
 /// 写错误日志。
@@ -496,19 +523,30 @@ pub fn pair_with_device(
 ///
 /// 发送端必须留在全局 —— 一旦被释放, 转发任务就再也收不到请求,
 /// 而宿主侧会一直在 [`next_approval`] 上空等。
-static APPROVALS: std::sync::Mutex<
+static APPROVALS: Mutex<
     Option<(
         tokio::sync::mpsc::Sender<ApprovalRequest>,
         tokio::sync::mpsc::Receiver<ApprovalRequest>,
     )>,
-> = std::sync::Mutex::new(None);
+> = Mutex::new(None);
+
+/// 与 [`APPROVALS`] 配套的条件变量。
+///
+/// 旧实现用 `try_recv + sleep(200ms)` 自旋，服务活着就恒定 ~5 次/秒唤醒。
+/// 现在生产者入队后 notify，消费者在同一把锁上 `wait_timeout`，没有请求时
+/// **一次唤醒都没有**。
+static APPROVAL_CV: Condvar = Condvar::new();
 
 /// 把 broadcast 的审批事件转发到宿主可消费的队列。
 fn install_approval_forwarder(mut rx: tokio::sync::broadcast::Receiver<ApprovalRequest>) {
     let (tx, out_rx) = tokio::sync::mpsc::channel::<ApprovalRequest>(16);
-    if let Ok(mut slot) = APPROVALS.lock() {
+    {
+        // 中毒时也要装进去：静默跳过会让审批链路永久失效且没有日志。
+        let mut slot = APPROVALS.lock().unwrap_or_else(|e| e.into_inner());
         *slot = Some((tx.clone(), out_rx));
     }
+    // 上一轮引擎的等待者可能还睡在条件变量上；新队列装好后叫醒它们。
+    APPROVAL_CV.notify_all();
     tokio::spawn(async move {
         loop {
             match rx.recv().await {
@@ -518,6 +556,11 @@ fn install_approval_forwarder(mut rx: tokio::sync::broadcast::Receiver<ApprovalR
                     if tx.send(req).await.is_err() {
                         break;
                     }
+                    // 必须拿**同一把锁**再 notify: 消费者在 try_recv 与
+                    // wait_timeout 之间持有它，否则会丢唤醒（消息已入队，
+                    // 消费者却睡到超时才醒）。
+                    let _guard = APPROVALS.lock().unwrap_or_else(|e| e.into_inner());
+                    APPROVAL_CV.notify_all();
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                     log_error(&format!("审批事件积压 {} 条, 已丢弃最旧数据", n));
@@ -530,29 +573,133 @@ fn install_approval_forwarder(mut rx: tokio::sync::broadcast::Receiver<ApprovalR
 
 /// 取下一个待审批请求 (最多等待 `timeout_ms` 毫秒)。超时返回 None。
 ///
-/// 用 `try_recv` + 短暂 sleep 轮询, **不跨 await 持锁**:
-/// `mpsc::Receiver` 不能 Clone, 也没法在 Mutex guard 里 await。
-/// 200ms 的轮询间隔对"最多等 60 秒"的审批完全够用；旧值 50ms 让
-/// Android 审批监听线程每 2 秒醒来 40 次，待命期是一笔持续的 CPU 唤醒开销。
+/// 阻塞在条件变量上，没有请求时零 CPU 唤醒；被生产者唤醒后立刻返回。
 pub fn next_approval(timeout_ms: u64) -> Option<String> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut guard = APPROVALS.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        {
-            let mut guard = APPROVALS.lock().unwrap_or_else(|e| e.into_inner());
-            match guard.as_mut() {
-                Some((_, rx)) => match rx.try_recv() {
-                    Ok(req) => return serde_json::to_string(&req).ok(),
-                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
-                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return None,
-                },
-                None => return None,
-            }
+        match guard.as_mut() {
+            Some((_, rx)) => match rx.try_recv() {
+                Ok(req) => return serde_json::to_string(&req).ok(),
+                // 空与断开都继续等剩余时间：引擎重启会重新装队列并 notify。
+                // 断开时若立刻返回，Kotlin 侧在 isEngineRunning 仍为 true 的
+                // 窗口里会 `?: continue` 空转，把待机 CPU 打满。
+                Err(_) => {}
+            },
+            None => return None,
         }
-        if std::time::Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return None;
         }
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        let (next, _) = APPROVAL_CV
+            .wait_timeout(guard, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+        guard = next;
     }
+}
+
+/// 当前正在进行的传输：`transfer_id -> 最后一次事件时刻`。
+///
+/// 传输进度事件每块都会发一次 `Transferring`，所以必须按 id 去重，
+/// 只有 0↔1 的跳变才通知宿主 —— 那是 CPU / Wi-Fi 唤醒锁的开关沿。
+///
+/// 存时刻而不是只存集合，是为了兜住"终态事件没发出来"的路径：
+/// 接收侧有几个 `?` 在首个 `Transferring` 之后直接返回（见 server.rs
+/// 的 spawn_blocking / hash_file / regrow_stream），没有终态事件，
+/// 只靠集合会永远留着那条 id。超过 [`TRANSFER_IDLE_TIMEOUT`] 没有
+/// 新进度就视为已结束。
+static ACTIVE_TRANSFERS: LazyLock<Mutex<HashMap<String, std::time::Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static TRANSFER_CV: Condvar = Condvar::new();
+
+/// 一条传输超过这个时长没有任何进度事件，就认为它已经死了。
+///
+/// 正常传输每个分块（4 MiB）都会刷新一次；300 秒只在"断网但 TCP 还挂着"
+/// 或"终态事件丢失"时才会触发。误杀代价最多是一次多余释放，下一次进度
+/// 会立刻重新置位，远小于整夜持锁。
+const TRANSFER_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// 把传输进度流折算成"是否有活跃传输"。
+///
+/// 为什么不在宿主侧直接订阅 progress 广播：JNI 没有 broadcast 语义，
+/// 而宿主真正需要的只是一个阻塞等待 + 当前状态，不需要每个分块的字节数。
+/// 这样移动端仍然只有一个消费者线程，待命期零轮询。
+fn install_progress_forwarder(mut rx: tokio::sync::broadcast::Receiver<TransferProgress>) {
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(p) => {
+                    let changed = {
+                        let mut ids = ACTIVE_TRANSFERS.lock().unwrap_or_else(|e| e.into_inner());
+                        match &p.status {
+                            TransferStatus::Transferring => ids
+                                .insert(p.transfer_id.clone(), std::time::Instant::now())
+                                .is_none(),
+                            TransferStatus::Completed
+                            | TransferStatus::Failed(_)
+                            | TransferStatus::Cancelled => {
+                                ids.remove(&p.transfer_id).is_some()
+                            }
+                            // 当前没有任何生产者发 Queued；将来即便有，排队也
+                            // 不该占唤醒锁，等真正开始传再置位。
+                            TransferStatus::Queued => false,
+                        }
+                    };
+                    if changed {
+                        // 与审批队列同一条同步纪律：先拿锁再 notify。
+                        let _guard = ACTIVE_TRANSFERS.lock().unwrap_or_else(|e| e.into_inner());
+                        TRANSFER_CV.notify_all();
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    // 广播积压时**无法知道**丢掉的里有没有终态事件。继续沿用
+                    // 旧集合会让已经结束的 id 永远留在里面 —— 宿主的唤醒锁
+                    // 就一直挂到 6 小时硬上限。清空后下一块进度会重新置位，
+                    // 代价最多是一次"释放又拿回"，远小于整夜持锁。
+                    let _ = n;
+                    if let Ok(mut ids) = ACTIVE_TRANSFERS.lock() {
+                        ids.clear();
+                    }
+                    TRANSFER_CV.notify_all();
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    if let Ok(mut ids) = ACTIVE_TRANSFERS.lock() {
+                        ids.clear();
+                    }
+                    TRANSFER_CV.notify_all();
+                    break;
+                }
+            }
+        }
+    });
+}
+
+/// 等待传输活跃状态变化，最多 `timeout_ms` 毫秒；返回当前是否有活跃传输。
+///
+/// `last_active` 是调用方**上一次**观察到的状态。若当前状态已经和它不同，
+/// 立即返回 —— 否则"宿主刚处理完一次返回、状态就跳变、再进入等待"这段
+/// 窗口里的 notify 会丢失，传输开始后可能白等满 30 秒才拿唤醒锁。
+/// 超时返回现状，调用方比较前后两次即可识别跳变，不会永远卡在错误状态。
+pub fn wait_transfer_activity(timeout_ms: u64, last_active: bool) -> bool {
+    use std::time::Duration;
+    let mut guard = ACTIVE_TRANSFERS.lock().unwrap_or_else(|e| e.into_inner());
+    // 先清掉长时间没有进度的"僵尸 id"（终态事件可能根本没发出来）。
+    let now = std::time::Instant::now();
+    guard.retain(|_, last| now.duration_since(*last) < TRANSFER_IDLE_TIMEOUT);
+    let current = !guard.is_empty();
+    if current != last_active {
+        return current;
+    }
+    let (mut guard, _) = TRANSFER_CV
+        .wait_timeout(guard, Duration::from_millis(timeout_ms))
+        .unwrap_or_else(|e| e.into_inner());
+    // 被唤醒后也要再清理一次：等待期间可能刚好跨过超时点。
+    let now = std::time::Instant::now();
+    guard.retain(|_, last| now.duration_since(*last) < TRANSFER_IDLE_TIMEOUT);
+    !guard.is_empty()
 }
 
 /// 回应审批请求。返回是否命中(已过期或已处理过时为 false)。
@@ -569,9 +716,11 @@ pub fn next_approval(timeout_ms: u64) -> Option<String> {
 /// 早先"通知栏没有输入框所以必然失败"的那个限制，是旧方向
 /// （接收方要替对端敲码）独有的问题。
 pub fn respond_approval(approval_id: &str, allow: bool) -> bool {
-    // 句柄 0 是唯一有效的当前句柄(与 device_id / send_files 的约定一致):
-    // 移动端只有一个引擎实例, 不需要按句柄区分。
-    let engine = match engine_for_handle(0) {
+    // 必须用 current_handle(): engine_for_handle(0) 会把 0 当 INVALID_HANDLE
+    // 直接返回 None —— 旧实现让通知栏的「允许 / 拒绝」永远命中 false，
+    // 用户看到的是"请求已超时"而其实审批还在等。移动端只有一个引擎实例，
+    // current_handle() 就是唯一正确的入口。
+    let engine = match engine_for_handle(current_handle()) {
         Some(e) => e,
         None => return false,
     };
@@ -596,4 +745,121 @@ pub fn probe(handle: i64, ip: &str) -> std::result::Result<crate::discovery::Dis
     runtime()
         .block_on(async { engine.probe_device(ip).await })
         .map_err(|e| describe(&e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use tokio::sync::broadcast;
+
+    fn progress(id: &str, status: TransferStatus) -> TransferProgress {
+        TransferProgress {
+            transfer_id: id.to_string(),
+            direction: crate::transport::TransferDirection::Send,
+            peer_device_id: "peer".to_string(),
+            peer_device_name: "对端".to_string(),
+            current_file: "a.bin".to_string(),
+            file_index: 1,
+            total_files: 1,
+            bytes_transferred: 0,
+            total_bytes: 1,
+            progress_percent: 0.0,
+            speed_bytes_per_sec: 0,
+            status,
+        }
+    }
+
+    fn approval(id: &str) -> ApprovalRequest {
+        ApprovalRequest {
+            approval_id: id.to_string(),
+            sender_id: "sender".to_string(),
+            sender_name: "对端".to_string(),
+            sender_ip: "127.0.0.1".to_string(),
+            file_count: 1,
+            total_size: 1,
+            total_size_formatted: "1 B".to_string(),
+            first_file_name: "a.bin".to_string(),
+            created_at: 0,
+            requires_grant_code: false,
+            grant_challenge: String::new(),
+        }
+    }
+
+    /// 轮询式等待，避免固定 sleep 在慢 CI 上偶发假红。
+    fn eventually(mut predicate: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if predicate() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        predicate()
+    }
+
+    /// 两个转发器都必须靠条件变量唤醒，且传输状态按 transfer_id 去重。
+    /// 放在同一个用例里跑，避免两个全局状态被并行用例互相踩。
+    #[test]
+    fn zero_polling_forwarders_wake_consumers() {
+        ACTIVE_TRANSFERS.lock().unwrap().clear();
+        // broadcast::channel 需要一个活着的 reactor；测试线程直接调用会 panic。
+        let ptx = runtime().block_on(async {
+            let ch = broadcast::channel::<TransferProgress>(16);
+            install_progress_forwarder(ch.1);
+            ch.0
+        });
+
+        let _ = ptx.send(progress("t1", TransferStatus::Transferring));
+        assert!(
+            eventually(|| ACTIVE_TRANSFERS.lock().unwrap().len() == 1),
+            "Transferring 未把 transfer_id 置为活跃"
+        );
+
+        // 同一个传输的后续分块不能制造额外的边沿
+        let _ = ptx.send(progress("t1", TransferStatus::Transferring));
+        assert_eq!(ACTIVE_TRANSFERS.lock().unwrap().len(), 1);
+
+        let _ = ptx.send(progress("t1", TransferStatus::Completed));
+        assert!(
+            eventually(|| ACTIVE_TRANSFERS.lock().unwrap().is_empty()),
+            "Completed 未清掉活跃状态 —— 宿主的唤醒锁会一直挂着"
+        );
+
+        let atx = runtime().block_on(async {
+            let ch = broadcast::channel::<ApprovalRequest>(16);
+            install_approval_forwarder(ch.1);
+            ch.0
+        });
+        // 先让消费者真正睡到条件变量上，再入队 —— 正好覆盖"丢唤醒"竞态。
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            entered_tx.send(()).expect("通知进入等待失败");
+            next_approval(3000)
+        });
+        entered_rx.recv().expect("审批等待线程没起来");
+        std::thread::sleep(Duration::from_millis(50));
+        let started = Instant::now();
+        let _ = atx.send(approval("a1"));
+        let got = waiter.join().expect("等待审批线程 panic").expect("未被唤醒");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(got.contains("a1"));
+
+        // 调用方上次观察到的状态与现状不符时必须立即返回，不能白等满超时。
+        ACTIVE_TRANSFERS.lock().unwrap().clear();
+        // 200ms 只为证明"超时返回现状"；用 30 秒会让单测白睡 30 秒。
+        assert!(!wait_transfer_activity(200, false));
+        ACTIVE_TRANSFERS
+            .lock()
+            .unwrap()
+            .insert("t2".to_string(), Instant::now());
+        let started = Instant::now();
+        assert!(wait_transfer_activity(200, false));
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "状态已变化却仍在等待 —— 传输开始时唤醒锁会晚 30 秒才拿"
+        );
+        ACTIVE_TRANSFERS.lock().unwrap().clear();
+        assert!(!wait_transfer_activity(200, true));
+    }
 }

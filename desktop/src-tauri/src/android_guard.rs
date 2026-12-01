@@ -54,6 +54,9 @@ const BLOCKING_METHODS: &[&str] = &[
     // 名册还要做一次"在线表 ∪ 信任库"的合并, 主线程调用会掉帧。
     "rosterJson",
     "generatePairPin",
+    // 条件变量上的阻塞等待，最长 3 秒；不能出现在 Activity 生命周期回调里。
+    "nextApproval",
+    "waitTransferActivity",
 ];
 
 /// **间接**阻塞入口: 这些宿主方法内部会走到阻塞的 core 接口。

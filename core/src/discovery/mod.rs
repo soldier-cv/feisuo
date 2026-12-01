@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::{broadcast, RwLock};
 use tracing::{error, info, warn};
@@ -89,7 +89,8 @@ const DEVICE_TTL_SECS: i64 = 30;
 ///
 /// 旧实现 TTL 固定 20 秒、信标固定 3 秒，相当于"连丢 7 轮才判离线"。
 /// 间隔可配之后必须联动：30 秒一跳却还按 20 秒判离线，设备会被反复
-/// 误判下线。取 3 轮保险，并保留 20 秒下限（快档行为完全不变）。
+/// 误判下线。取 3 轮保险，并保留 30 秒下限 —— 混合节奏的局域网里，
+/// 对端可能正处于待命（10 秒一包），20 秒下限只能容忍一次丢包。
 fn device_ttl_secs(interval_secs: u64) -> i64 {
     std::cmp::max(DEVICE_TTL_SECS, (interval_secs as i64) * 3)
 }
@@ -99,7 +100,28 @@ fn device_ttl_secs(interval_secs: u64) -> i64 {
 /// 待命的省电来自**释放 Wi-Fi 组播锁 + 不再发组播/广播**，而不是把频率
 /// 压到极低：间隔保持 10 秒，与默认活跃档一致，这样对端按默认 10 秒
 /// 配置算出的 30 秒 TTL 恰好有 3 轮容错，不会因为节奏不匹配而闪烁。
+///
+/// 曾考虑把待命间隔放宽到 20 秒，但那会让"对端默认 30 秒 TTL"只剩 1 次
+/// 丢包容错（20×2=40 > 30），电脑侧名册会反复闪烁，违反"已配对随时收发"。
+/// 真正该省的是组播 TX 与轮询唤醒，不是这几十字节的单播包。
 pub const STANDBY_INTERVAL_SECS: u64 = 10;
+
+/// 前台快扫窗口使用的发现间隔（秒）。
+///
+/// 用户刚打开 App 或站在配对页上时，"新设备多久出现"优先于电量。
+pub const FAST_SCAN_INTERVAL_SECS: u64 = 3;
+
+/// 根据三个维度算出本轮发现间隔。单独成函数是为了锁住优先级：
+/// 待命 > 快扫 > 配置值 —— 待机永远不能被前台快扫意外唤醒。
+fn broadcast_interval_secs(standby: bool, fast_active: bool, configured: u64) -> u64 {
+    if standby {
+        STANDBY_INTERVAL_SECS
+    } else if fast_active {
+        FAST_SCAN_INTERVAL_SECS
+    } else {
+        crate::config::effective_discovery_interval(configured)
+    }
+}
 
 /// 从信任库端点字符串里取出 IP。
 ///
@@ -413,6 +435,11 @@ pub struct DiscoveryService {
     /// 模式切换唤醒。没有它的话，待命 10 秒的 sleep 要睡满才响应回前台，
     /// 用户体感是"回到 App 后新设备迟迟出不来"。
     standby_changed: Arc<tokio::sync::Notify>,
+    /// 前台快扫窗口的截止时刻。`None` = 没有窗口。
+    ///
+    /// 刻意放在运行时状态而不是 `AppConfig`: 快扫是"用户正在看界面"的
+    /// 即时需求，写进配置会同步到桌面端、还会污染待命节奏。
+    fast_until: Arc<Mutex<Option<Instant>>>,
     /// 后台任务的 JoinHandle。
     ///
     /// 必须持有它们才能在 stop() 里 **abort**: 只置标志的话, 三个循环
@@ -442,6 +469,7 @@ impl DiscoveryService {
                 stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 standby: Arc::new(AtomicBool::new(false)),
                 standby_changed: Arc::new(tokio::sync::Notify::new()),
+                fast_until: Arc::new(Mutex::new(None)),
                 tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
             },
             rx,
@@ -469,6 +497,18 @@ impl DiscoveryService {
 
     pub fn is_standby(&self) -> bool {
         self.standby.load(Ordering::SeqCst)
+    }
+
+    /// 请求一个持续 `secs` 秒的前台快扫窗口。
+    ///
+    /// 只改运行时状态，不落盘；窗口到期自动回配置档。调用 `notify_waiters`
+    /// 让正在 sleep 的广播循环立刻用新节奏重来一轮。
+    pub fn request_fast_scan(&self, secs: u64) {
+        let until = Instant::now() + Duration::from_secs(secs);
+        if let Ok(mut guard) = self.fast_until.lock() {
+            *guard = Some(until);
+        }
+        self.standby_changed.notify_waiters();
     }
 
     /// 请求停止发现服务 (广播循环 + 监听循环 + 过期清理循环)。
@@ -809,6 +849,7 @@ impl DiscoveryService {
         let b_stopped = self.stopped.clone();
         let b_standby = self.standby.clone();
         let b_standby_changed = self.standby_changed.clone();
+        let b_fast_until = self.fast_until.clone();
         // 上一次打过日志的目标清单指纹（用来只打"首次 + 变化"）
         let b_last_plan = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
         // 读取收包来源统计（接收侧写、这里读），见 src_counts 的注释
@@ -836,15 +877,17 @@ impl DiscoveryService {
                     info!("发现广播循环已停止");
                     break;
                 }
-                // 待命模式每轮读一次：Android App 退到后台后立即降为
-                // "30 秒一次、只发已知端点"，回前台下一轮就恢复全量发现。
+                // 待命模式每轮读一次：Android App 退到后台或屏幕熄灭后
+                // 立即降为 "10 秒一次、只发已知端点"，回前台/亮屏下一轮恢复全量发现。
                 let standby = b_standby.load(Ordering::SeqCst);
-                let interval_secs = if standby {
-                    STANDBY_INTERVAL_SECS
-                } else {
-                    let cfg = b_config.read().await;
-                    crate::config::effective_discovery_interval(cfg.discovery_interval_secs)
-                };
+                let fast_active = b_fast_until
+                    .lock()
+                    .ok()
+                    .and_then(|g| *g)
+                    .map(|until| Instant::now() < until)
+                    .unwrap_or(false);
+                let configured = b_config.read().await.discovery_interval_secs;
+                let interval_secs = broadcast_interval_secs(standby, fast_active, configured);
                 // tokio::time::interval 的首轮是立即触发的；sleep 不是，
                 // 这里显式保留"启动即发一次"的语义。
                 if !first_tick {
@@ -1473,10 +1516,14 @@ impl DiscoveryService {
         let p_config = self.config.clone();
         let p_standby = self.standby.clone();
         let cleanup_task = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            // 5 秒一次纯属浪费：在线 TTL 最短也是 30 秒，提前清掉没有收益，
+            // 待命期却是每 5 秒一次写锁 + HashMap 扫描。
+            // 但也不能放到 30 秒：那会让"已离线"最多晚 60 秒才从名册消失，
+            // 与"随时收发"的状态显示不符。15 秒是两者的折中。
+            let mut interval = tokio::time::interval(Duration::from_secs(15));
             loop {
                 // 与广播/监听循环一样: 标志优先, 避免 notify_waiters 丢唤醒。
-                // 漏掉这个循环的关闭更隐蔽 —— stop() 之后它每 5 秒仍写一次锁,
+                // 漏掉这个循环的关闭更隐蔽 —— stop() 之后它仍会周期性写锁,
                 // 第二次 start() 就会有两个清理任务同时操作同一张表。
                 if p_stopped.load(std::sync::atomic::Ordering::SeqCst) {
                     info!("发现过期清理循环已停止");
@@ -1494,8 +1541,8 @@ impl DiscoveryService {
                 // 会让对端在列表里反复闪烁。
                 let ttl = {
                     let cfg = p_config.read().await;
-                    // 待命 30 秒一跳，TTL 也按 30 秒算（3 轮容错），否则
-                    // 对端名册里的本机会不停闪烁。
+                    // 待命与配置档同节奏，TTL 也按该间隔算（3 轮容错），
+                    // 否则对端名册里的本机会不停闪烁。
                     let secs = if p_standby.load(Ordering::SeqCst) {
                         STANDBY_INTERVAL_SECS
                     } else {
@@ -1803,6 +1850,18 @@ impl DiscoveryService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 优先级必须是 待命 > 快扫 > 配置值。
+    /// 待命期被快扫意外唤醒，会让刚释放的 MulticastLock 又拿回来，
+    /// 待机省电就白做了。
+    #[test]
+    fn broadcast_interval_priority_is_standby_then_fast_then_config() {
+        assert_eq!(broadcast_interval_secs(true, true, 30), STANDBY_INTERVAL_SECS);
+        assert_eq!(broadcast_interval_secs(false, true, 30), FAST_SCAN_INTERVAL_SECS);
+        assert_eq!(broadcast_interval_secs(false, false, 0), 3); // clamp 到下限
+        assert_eq!(broadcast_interval_secs(false, false, 20), 20);
+        assert_eq!(broadcast_interval_secs(false, false, 999), 30); // clamp 到上限
+    }
 
     /// 守卫：`take_window` 取到的必须是**真实值**，且四项明细不得被清零。
     ///

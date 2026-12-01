@@ -5,8 +5,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -15,6 +17,8 @@ import android.net.wifi.WifiManager
 import android.net.wifi.WifiManager.MulticastLock
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
+import java.util.concurrent.TimeUnit
 import android.util.Log
 import android.widget.Toast
 
@@ -43,12 +47,42 @@ class FeisuoDaemonService : Service() {
         const val ACTION_REFRESH = "net.findfine.feisuo.action.REFRESH_NOTIFICATION"
         private const val ACTION_ALLOW = "net.findfine.feisuo.action.ALLOW"
         private const val ACTION_REJECT = "net.findfine.feisuo.action.REJECT"
-        /** 切换待命/活跃发现模式：App 退后台 → 待命（释放组播锁），回前台 → 活跃 */
-        private const val ACTION_SET_STANDBY = "net.findfine.feisuo.action.SET_STANDBY"
-        private const val EXTRA_STANDBY = "standby"
+        /** 前台状态变化：由 Activity 生命周期写入，服务再叠加屏幕状态定模式 */
+        private const val ACTION_SET_FOREGROUND = "net.findfine.feisuo.action.SET_FOREGROUND"
+        private const val EXTRA_FOREGROUND = "foreground"
         private const val EXTRA_APPROVAL_ID = "approval_id"
         /** 改名后随刷新通知一起带进来，省一次阻塞的配置读取 */
         private const val EXTRA_DEVICE_NAME = "device_name"
+        /**
+         * 传输活跃状态的硬上限。正常传输结束会立刻清掉；这个上限只兜住
+         * "core 没投出终态事件"的异常路径，避免发现模式被永久按在活跃档。
+         * 与 WakeLock 的 6 小时 acquire 超时保持一致。
+         */
+        private const val TRANSFER_HARD_LIMIT_MS = 6L * 60 * 60 * 1000
+
+        /**
+         * 通知服务主界面的前台状态。
+         *
+         * 待命判定是 **前台 && 屏幕亮** 两个维度：Activity 的 onPause 在锁屏时
+         * 未必立刻回调，只靠它会让整夜亮不着的手机仍持有组播锁。屏幕状态由
+         * 本服务自己注册的动态广播维护，两个维度叠加后决定是否切待命。
+         *
+         * 用户点通知栏「停止」后服务已销毁。此时若 onResume/onPause 再
+         * startService，会把刚停掉的服务**重新拉起来** —— 与用户意图相反。
+         * 引擎没跑就没有模式可切，所以这里先判引擎。
+         */
+        fun setForeground(context: Context, foreground: Boolean) {
+            FeisuoRuntime.appForeground = foreground
+            if (!FeisuoRuntime.isEngineRunning()) return
+            try {
+                val i = Intent(context, FeisuoDaemonService::class.java)
+                    .setAction(ACTION_SET_FOREGROUND)
+                    .putExtra(EXTRA_FOREGROUND, foreground)
+                context.startService(i)
+            } catch (e: Exception) {
+                Log.w(TAG, "切换前台状态失败: ${e.message}")
+            }
+        }
 
         /**
          * 让运行中的服务重挂一次常驻通知。
@@ -60,27 +94,6 @@ class FeisuoDaemonService : Service() {
          *
          * @param deviceName 传了就同时更新通知里的设备名（用户刚改完名）。
          */
-        /**
-         * App 前台/后台切换时通知服务切换发现模式。
-         *
-         * 待命时释放 MulticastLock，让 Wi-Fi 网卡可以过滤组播、进入深睡；
-         * 活跃时重新拿锁做全量发现。core 侧同时切换为"只向已知端点单播"。
-         */
-        fun setStandby(context: Context, standby: Boolean) {
-            // 用户点通知栏「停止」后服务已销毁。此时若 onResume/onPause
-            // 再 startService，会把刚停掉的服务**重新拉起来**、引擎和组播锁
-            // 一起复活 —— 与用户意图直接相反。引擎没跑就没有模式可切。
-            if (!FeisuoRuntime.isEngineRunning()) return
-            try {
-                val i = Intent(context, FeisuoDaemonService::class.java)
-                    .setAction(ACTION_SET_STANDBY)
-                    .putExtra(EXTRA_STANDBY, standby)
-                context.startService(i)
-            } catch (e: Exception) {
-                Log.w(TAG, "切换待命模式失败: ${e.message}")
-            }
-        }
-
         fun refreshNotification(context: Context, deviceName: String? = null) {
             try {
                 val i = Intent(context, FeisuoDaemonService::class.java)
@@ -100,8 +113,43 @@ class FeisuoDaemonService : Service() {
     /** 当前是否待命。初始为活跃（服务由前台 Activity 拉起），退后台才切待命。 */
     @Volatile
     private var standby = false
+    /** 屏幕是否点亮。与 FeisuoRuntime.appForeground 一起决定待命模式。 */
+    @Volatile
+    private var screenOn = true
+    /**
+     * 是否有传输在跑。传输期强制活跃态：重新拿组播锁、core 恢复全量发现。
+     *
+     * 用户明确"打开或传输时性能优先，接收文件时再拉满"。待命模式只影响
+     * 发现与射频省电，不影响 TCP 吞吐，但既然此刻不考虑电量，就把发现
+     * 也拉回全量，避免对端在这段时间里拿不到最新的端口/IP 信息。
+     */
+    @Volatile
+    private var transferActive = false
+    /** 本轮传输开始时刻；给"强制活跃 + 唤醒锁"加同样的 6 小时硬上限。 */
+    @Volatile
+    private var transferActiveSinceMs = 0L
+    /**
+     * 服务正在销毁。
+     *
+     * `onDestroy` 先释放组播锁、再关引擎；而 `FeisuoRuntime.shutdown()` 会
+     * 在 FFI 内部唤醒传输监听线程，那一刻 Kotlin 的 `engine` 还没置无效。
+     * 没有这个标志，watcher 会在锁已释放之后重新 `applyStandby(false)` 并把
+     * 组播锁拿回来 —— 之后没有任何人会释放它。
+     */
+    @Volatile
+    private var stopping = false
+    private var screenReceiver: BroadcastReceiver? = null
     /** 审批监听线程; 停止服务时必须结束它, 否则它会一直占着引擎句柄 */
     private var approvalThread: Thread? = null
+    /**
+     * 传输期唤醒锁监听线程。core 把进度流折算成 0↔1 状态，这里阻塞等待，
+     * 有传输时拿 CPU + Wi-Fi 锁，传完立刻放 —— 锁屏 Doze 不会挂起大文件。
+     */
+    private var transferWatcher: Thread? = null
+    @Volatile
+    private var transferWakeLock: PowerManager.WakeLock? = null
+    @Volatile
+    private var transferWifiLock: WifiManager.WifiLock? = null
     /**
      * 引擎就绪后读到的本机设备名。
      *
@@ -132,11 +180,15 @@ class FeisuoDaemonService : Service() {
         //    每次开机、每次应用更新都会跑一遍, 是稳定的 ANR/卡顿来源。
         startEngineOnWorker()
 
-        // 3) 组播锁与网络监听只是系统服务查询, 很快, 留主线程无妨。
-        acquireMulticastLock()
+        // 3) 屏幕 / 网络监听只是系统服务查询, 很快, 留主线程无妨。
+        //    组播锁不在这里无条件拿：引擎还没起来、或此刻屏幕已灭，拿了就是
+        //    白白让 Wi-Fi 保持唤醒。引擎就绪或前台状态变化时会按二维状态决定。
+        screenOn = getSystemService(PowerManager::class.java)?.isInteractive != false
+        registerScreenReceiver()
         registerNetworkCallback()
-        // 4) 审批监听: 让未配对电脑也能投递文件(需用户确认)。
+        // 4) 审批监听与传输唤醒锁监听：两条阻塞 JNI，都必须在后台线程。
         startApprovalWatcher()
+        startTransferWatcher()
     }
 
     /**
@@ -266,9 +318,14 @@ class FeisuoDaemonService : Service() {
                 if (FeisuoRuntime.isEngineRunning()) {
                     Log.i(TAG, "core 引擎就绪, 自连待命中")
                     // 引擎是在后台线程晚于 onResume/onPause 起来的。若这期间
-                    // App 已经退到后台，core 仍持有默认的活跃态 —— 必须把
-                    // 当前模式补一遍，否则"待命但仍在发组播"会一直耗电。
-                    FeisuoRuntime.setDiscoveryStandby(standby)
+                    // App 已经退到后台或屏幕已灭，core 仍持有默认的活跃态 ——
+                    // 必须按"前台 && 屏幕亮"补一遍，否则"待命但仍发组播"会耗电。
+                    applyDesiredMode()
+                    // 冷启动时 MainActivity.onResume 早于引擎就绪，那次快扫请求
+                    // 会被跳过；引擎起来后补一次，否则"刚打开发现慢"只在首启出现。
+                    if (FeisuoRuntime.appForeground && screenOn) {
+                        runCatching { NativeBridge.requestFastScan(30) }
+                    }
                     // 通知栏是用户判断"飞梭还开着吗"的唯一地方。
                     // 引擎起来之前只能写静态文案，现在把真实设备名补上去 ——
                     // 否则同一局域网里三台手机的通知长得一模一样。
@@ -323,8 +380,13 @@ class FeisuoDaemonService : Service() {
             refreshPersistentNotification()
             return START_NOT_STICKY
         }
-        if (intent != null && ACTION_SET_STANDBY == intent.action) {
-            applyStandby(intent.getBooleanExtra(EXTRA_STANDBY, true))
+        if (intent != null && ACTION_SET_FOREGROUND == intent.action) {
+            // 两条路径必须一致：companion 里已经写过一次静态标志，这里再读
+            // intent 里的值，避免"参数存在但没人读"的假接口。
+            FeisuoRuntime.appForeground = intent.getBooleanExtra(
+                EXTRA_FOREGROUND, FeisuoRuntime.appForeground,
+            )
+            applyDesiredMode()
             return START_NOT_STICKY
         }
         if (intent != null && ACTION_STOP == intent.action) {
@@ -360,8 +422,16 @@ class FeisuoDaemonService : Service() {
     override fun onDestroy() {
         // 必须先停审批线程: 它循环调用 nativeNextApproval, 会一直占着
         // 引擎; 服务已销毁而线程还活着, 下一个服务实例起来时会多出一个消费者。
+        // 必须最先执行：挡住 watcher 在 shutdown 唤醒后重新拿组播锁。
+        beginStopping()
         approvalThread?.interrupt()
         approvalThread = null
+        transferWatcher?.interrupt()
+        transferWatcher = null
+        // 唤醒锁必须在 stopSelf 的路径上同步释放，不能等 watcher 睡满 30 秒
+        // 才醒来 —— 那段时间手机会一直被强制唤醒。
+        releaseTransferLocks()
+        unregisterScreenReceiver()
         unregisterNetworkCallback()
         releaseMulticastLock()
         // 必须真正停掉 core 引擎, 否则:
@@ -474,34 +544,197 @@ class FeisuoDaemonService : Service() {
     }
 
     /**
+     * 在监视器内进入销毁态：等在途的 `applyDesiredMode` 结束后再置位，
+     * 之后所有模式切换都会被首行挡住，不会在释放锁之后重新拿锁。
+     */
+    @Synchronized
+    private fun beginStopping() {
+        stopping = true
+    }
+
+    /**
+     * 按「前台 && 屏幕亮」算出目标模式。
+     *
+     * 只看 Activity 生命周期不够：锁屏时 onPause 未必立刻回调，而用户已经
+     * 不在看界面了。屏幕亮灭由动态广播维护，两个维度叠加，任一不满足即待命。
+     */
+    @Synchronized
+    private fun applyDesiredMode() {
+        if (stopping) return
+        if (!FeisuoRuntime.isEngineRunning()) return
+        // 传输期强制活跃：这是性能窗口，接收文件时尤其不能还在省电模式。
+        applyStandby(!transferActive && (!FeisuoRuntime.appForeground || !screenOn))
+    }
+
+    private fun registerScreenReceiver() {
+        if (screenReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                screenOn = when (intent?.action) {
+                    Intent.ACTION_SCREEN_ON -> true
+                    Intent.ACTION_SCREEN_OFF -> false
+                    else -> screenOn
+                }
+                applyDesiredMode()
+            }
+        }
+        try {
+            registerReceiver(receiver, IntentFilter(Intent.ACTION_SCREEN_ON).apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+            })
+            screenReceiver = receiver
+        } catch (e: Exception) {
+            Log.w(TAG, "注册屏幕状态监听失败: ${e.message}")
+        }
+    }
+
+    private fun unregisterScreenReceiver() {
+        screenReceiver?.let { runCatching { unregisterReceiver(it) } }
+        screenReceiver = null
+    }
+
+    /**
+     * 传输期唤醒锁监听：阻塞在 core 的传输状态上，0↔1 跳变时开关锁。
+     *
+     * 这是**性能保障**而不是省电项：Doze 会在锁屏后挂起应用，没有 CPU 锁
+     * 时大文件可能传到一半停住。Wi-Fi 锁同时保证射频维持高吞吐档。
+     * 系统分享走的是独立 Activity，生命周期不经过 MainActivity，所以
+     * 这个监听必须放在服务里、由 core 的事件驱动，不能挂在界面上。
+     */
+    private fun startTransferWatcher() {
+        if (transferWatcher != null) return
+        val t = Thread({
+            var active = false
+            while (!Thread.currentThread().isInterrupted) {
+                // .so 还没加载完 / 引擎启动失败时，waitTransferActivity 会
+                // 立刻返回 false。没有这个 sleep 就是 100% 空转占满一个核。
+                if (!FeisuoRuntime.isEngineRunning()) {
+                    try {
+                        Thread.sleep(1000)
+                    } catch (e: InterruptedException) {
+                        break
+                    }
+                    continue
+                }
+                val now = try {
+                    NativeBridge.waitTransferActivity(30_000, active)
+                } catch (e: Throwable) {
+                    Log.w(TAG, "读取传输状态失败: ${e.message}")
+                    false
+                }
+                if (now != active) {
+                    active = now
+                    transferActive = now
+                    transferActiveSinceMs = if (now) System.currentTimeMillis() else 0L
+                    // 传输开始：从待命切回全量发现并重新拿组播锁；
+                    // 传输结束：按前台/屏幕状态回到应得的模式。
+                    applyDesiredMode()
+                    if (active) acquireTransferLocks() else releaseTransferLocks()
+                } else if (active && transferActiveSinceMs > 0 &&
+                    System.currentTimeMillis() - transferActiveSinceMs > TRANSFER_HARD_LIMIT_MS
+                ) {
+                    // 终态事件可能因 core 内部 panic / 广播积压而丢失。
+                    // 这里强制释放一次；若 core 仍报活跃，下一轮会重新拿锁，
+                    // 真正的"僵尸 id"由 core 的 300 秒空闲剪枝清掉。因此这个
+                    // 分支是续期兜底，不是"6 小时后一定不再活跃"的硬保证。
+                    Log.w(TAG, "传输活跃超过硬上限，强制释放唤醒锁并回到待命")
+                    active = false
+                    transferActive = false
+                    transferActiveSinceMs = 0L
+                    applyDesiredMode()
+                    releaseTransferLocks()
+                }
+            }
+            transferActive = false
+            transferActiveSinceMs = 0L
+            releaseTransferLocks()
+        }, "feisuo-transfer-watch").apply { isDaemon = true }
+        transferWatcher = t
+        t.start()
+    }
+
+    /** 唤醒锁带 6 小时硬上限：即使 core 意外不报结束，也不会永久绑住 CPU。 */
+    @Synchronized
+    private fun acquireTransferLocks() {
+        if (transferWakeLock != null) return
+        try {
+            getSystemService(PowerManager::class.java)
+                ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "feisuo:transfer")
+                ?.apply {
+                    setReferenceCounted(false)
+                    acquire(TimeUnit.HOURS.toMillis(6))
+                }
+                ?.let { transferWakeLock = it }
+            // HIGH_PERF 自 API 34 起被废弃并自动降级到 LOW_LATENCY；
+            // 直接在 29+ 用 LOW_LATENCY，老系统才退回 HIGH_PERF。
+            val wifiMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            applicationContext.getSystemService(WifiManager::class.java)
+                ?.createWifiLock(wifiMode, "feisuo:transfer")
+                ?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+                ?.let { transferWifiLock = it }
+            Log.i(TAG, "传输开始：已获取 CPU 与 Wi-Fi 唤醒锁")
+        } catch (e: Exception) {
+            Log.w(TAG, "获取传输唤醒锁失败: ${e.message}")
+        }
+    }
+
+    @Synchronized
+    private fun releaseTransferLocks() {
+        // onDestroy（主线程）与 watcher 线程可能同时走到这里；非引用计数锁
+        // 重复 release 会抛 WakeLock under-locked，而 onDestroy 抛异常就是崩。
+        transferWakeLock?.let { runCatching { if (it.isHeld) it.release() } }
+        transferWakeLock = null
+        transferWifiLock?.let { runCatching { if (it.isHeld) it.release() } }
+        transferWifiLock = null
+    }
+
+    /**
      * 切换活跃 / 待命发现模式。
      *
-     * 待命（App 退到后台）时：
-     *   - core 只向信任库里的已知端点每 30 秒单播一次，不发组播/广播；
+     * 待命（App 退到后台或屏幕熄灭）时：
+     *   - core 只向信任库里的已知端点每 10 秒单播一次，不发组播/广播；
      *   - 这里释放 MulticastLock，Wi-Fi 网卡得以过滤组播、进入深睡 ——
      *     这是待命期最大的省电项。
-     * 活跃（App 回前台）时反过来：core 恢复全量组播发现，这里重新拿锁。
+     * 活跃时反过来：core 恢复全量组播发现，这里重新拿锁。
      *
      * 接收循环从不关闭，单播 Probe 仍会被应答，所以已配对电脑仍能发现本机。
      */
+    @Synchronized
     private fun applyStandby(value: Boolean) {
-        if (standby == value) return
+        // 第二道闸：将来若有新入口绕过 applyDesiredMode 直接调到这里，
+        // 也不能在销毁后把锁拿回来。
+        if (stopping) return
+        val changed = standby != value
         standby = value
         if (!FeisuoRuntime.setDiscoveryStandby(value) && FeisuoRuntime.isEngineRunning()) {
             Log.w(TAG, "core 未确认待命模式切换，Kotlin 与 core 状态可能分叉")
         }
+        // 不能只按 `standby` 标志做幂等：冷启动时标志初值就是 false，
+        // 逻辑上"已经是活跃"，但物理上组播锁还没拿。每次调用都对齐一次
+        // 物理状态，acquire/release 自己会做 isHeld 检查，代价可以忽略。
         if (value) {
             releaseMulticastLock()
-            Log.i(TAG, "进入待命模式：已释放组播锁，仅向已配对设备单播保活")
+            if (changed) Log.i(TAG, "进入待命模式：已释放组播锁，仅向已配对设备单播保活")
         } else {
             acquireMulticastLock()
-            Log.i(TAG, "进入活跃发现模式：已重新获取组播锁，恢复全量发现")
+            if (changed) Log.i(TAG, "进入活跃发现模式：已重新获取组播锁，恢复全量发现")
         }
     }
 
+    @Synchronized
     private fun acquireMulticastLock() {
-        // BOOT_COMPLETED 触发时 Wi-Fi 往往还没关联成功，
-        // 旧实现失败后不再重试，导致整个进程生命周期内 mDNS 全被过滤。
+        // 第三道闸：销毁流程里绝不能再新建组播锁。
+        if (stopping) return
+        // 网络刚恢复时 Wi-Fi 可能还没关联完；失败不致命，
+        // NetworkCallback.onAvailable 会在关联完成后再试一次。
         if (multicastLock?.isHeld == true) {
             return
         }
@@ -517,6 +750,7 @@ class FeisuoDaemonService : Service() {
         }
     }
 
+    @Synchronized
     private fun releaseMulticastLock() {
         multicastLock?.let {
             if (it.isHeld) {
@@ -538,12 +772,17 @@ class FeisuoDaemonService : Service() {
             val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
                     Log.i(TAG, "网络可用: $network, ${if (standby) "待命模式不重取组播锁" else "重新确认组播锁"}")
-                    // 待命时刻意不重取：那会让 Wi-Fi 重新为组播保持唤醒，
-                    // 把刚省下来的电又花回去。回前台时 applyStandby 会拿。
-                    if (!standby) acquireMulticastLock()
-                    // 电脑大概率是刚重新出现在局域网里, 把上次分享失败
-                    // 而暂存的文件补发出去。
-                    retryPendingOnWorker()
+                    if (FeisuoRuntime.isEngineRunning()) {
+                        // 交给统一状态机：待命时不会碰锁，活跃时才拿。
+                        applyDesiredMode()
+                        // 电脑大概率是刚重新出现在局域网里, 把上次分享失败
+                        // 而暂存的文件补发出去。
+                        retryPendingOnWorker()
+                    } else {
+                        // 引擎没起来（或启动失败）时绝不能顺手拿锁 ——
+                        // 那样没有任何人会在后面释放它。
+                        releaseMulticastLock()
+                    }
                 }
 
                 override fun onLost(network: Network) {

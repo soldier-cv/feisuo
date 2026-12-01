@@ -96,6 +96,24 @@ object NativeBridge {
     }
 
     /**
+     * 请求前台快扫窗口。`secs` 秒内用最快档发发现信标，之后自动回配置档。
+     *
+     * 这是性能开关：用户刚打开 App 或站在配对页时，"新设备多久出现"
+     * 比电量重要。它不写 config.json，待命节奏完全不受影响。
+     */
+    fun requestFastScan(secs: Int): Boolean =
+        if (loaded) nativeRequestFastScan(secs) else false
+
+    /**
+     * 阻塞等待传输活跃状态变化，返回**当前**是否有传输在跑。
+     *
+     * 必须由后台线程调用。调用方比较前后两次返回值即可拿到 0↔1 跳变，
+     * 用来开关 CPU / Wi-Fi 唤醒锁；即使某次唤醒丢失也不会卡在错误状态。
+     */
+    fun waitTransferActivity(timeoutMs: Int, lastActive: Boolean): Boolean =
+        if (loaded) nativeWaitTransferActivity(timeoutMs, lastActive) else false
+
+    /**
      * 已配对设备的 JSON 数组快照 (供系统分享流程挑选推送目标)。
      * 引擎未启动或读取失败时返回 "[]", 不会是 null。
      */
@@ -213,6 +231,8 @@ object NativeBridge {
     private external fun nativeGetConfigJson(): String?
     private external fun nativeSetDeviceName(name: String): String?
     private external fun nativeSetDiscoveryStandby(standby: Boolean): Boolean
+    private external fun nativeRequestFastScan(secs: Int): Boolean
+    private external fun nativeWaitTransferActivity(timeoutMs: Int, lastActive: Boolean): Boolean
     private external fun nativeGetTrustedDevicesJson(): String?
     private external fun nativeGetRosterJson(): String?
     private external fun nativeGeneratePairPin(): String?

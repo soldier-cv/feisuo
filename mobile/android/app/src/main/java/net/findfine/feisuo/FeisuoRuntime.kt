@@ -155,4 +155,15 @@ object FeisuoRuntime {
     @Volatile
     var engine: Long = NativeBridge.INVALID_HANDLE
         private set
+
+    /**
+     * 主界面是否在前台。
+     *
+     * 服务的待命判定是 **前台 && 屏幕亮** 两个维度，不能只看 Activity
+     * 生命周期：锁屏后 Activity 未必立刻回调 onPause，而用户已经不在看
+     * 界面了，此时继续持有组播锁纯属浪费。由 MainActivity 的
+     * onResume/onPause 写入，服务读取。
+     */
+    @Volatile
+    var appForeground: Boolean = false
 }

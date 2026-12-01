@@ -140,15 +140,19 @@ flowchart TB
    - 移除 `RECEIVE_BOOT_COMPLETED` 广播接收器；不向系统申请自启动；
    - 随应用启动激活服务（`android:stopWithTask="true"`），在用户滑动清除卡片或退出时调用 `onTaskRemoved` 立即 `stopSelf()` 并完全关闭 Rust 网络引擎 (`FeisuoRuntime.shutdown()`)，零后台驻留。
 2. **活跃 / 待命双模式（待命节电的核心）**：
-   - **活跃**（App 在前台）：持有 `WifiManager.MulticastLock`，core 发全量组播/广播信标，新设备也能互相发现；
-   - **待命**（App 退到后台）：释放 `MulticastLock` 让 Wi-Fi 网卡过滤组播、进入深睡；core 切为"只向信任库里的已知端点每 10 秒单播一次"，对端名册靠 `mark_seen` 保持在线。UDP 42101 接收循环与 TCP 42100 常开，**单播 Probe 照常应答**，已配对电脑仍可随时发现并发文件。代价是待命期新设备无法靠广播发现你，需 App 回前台开窗；
-   - 模式由 `MainActivity.onResume/onPause` 经 `FeisuoDaemonService.setStandby()` 下发，JNI `nativeSetDiscoveryStandby` 传到 core，广播循环每轮读取，下一轮立即生效。
-   - 前台服务存活期间持有 `WifiManager.MulticastLock`，防止系统休眠 Wi-Fi 组播过滤导致局域网无法探测（这是当前实现）；
-   - **待改进**：设计稿曾要求"活跃传输期间持有 `PowerManager.PARTIAL_WAKE_LOCK`"，当前代码并未实现。没有 CPU 唤醒锁对电量是好事，但大文件传输在锁屏 / Doze 下可能被挂起，需要在"传输可靠性"与"耗电"之间权衡后再决定是否补上。
-3. **会话级前台服务通知**：
+   - **活跃**（App 在前台**且**屏幕点亮）：持有 `WifiManager.MulticastLock`，core 发全量组播/广播信标，新设备也能互相发现。刚回到前台或进入配对页时额外开 15~30 秒快扫窗口（3 秒一轮），这是性能开关，只改运行时节奏、不写配置；
+   - **待命**（App 退到后台**或**屏幕熄灭）：释放 `MulticastLock` 让 Wi-Fi 网卡过滤组播、进入深睡；core 切为"只向信任库里的已知端点每 10 秒单播一次"，对端名册靠 `mark_seen` 保持在线。UDP 42101 接收循环与 TCP 42100 常开，**单播 Probe 照常应答**，已配对电脑仍可随时发现并发文件。代价是待命期新设备无法靠广播发现你，需 App 回前台开窗；
+   - 待命保活**刻意保持 10 秒不放宽**：对端默认在线 TTL 是 30 秒，20 秒间隔只剩一次丢包容错，名册会闪离线。待机真正该省的是组播 TX 与 CPU 唤醒，不是这几十字节的单播包；
+   - 模式由 `MainActivity.onResume/onPause`（写入 `FeisuoRuntime.appForeground`）与服务自身注册的 `ACTION_SCREEN_ON/OFF` 接收器共同决定，经 `FeisuoDaemonService.setForeground()` 下发，JNI `nativeSetDiscoveryStandby` 传到 core，广播循环每轮读取，下一轮立即生效；
+   - **空闲态零轮询**：审批监听从 `try_recv + sleep(200ms)` 改为条件变量阻塞等待，没有请求时零 CPU 唤醒；发现过期清理从 5 秒放宽到 15 秒；名册只在前台轮询 5 秒一次，且做差分渲染（整行比较），控件没变化就不重建。
+3. **传输期唤醒锁（性能保障，不是节电项）**：
+   - core 把传输进度流折算成"是否有活跃传输"的 0↔1 状态，经 JNI `nativeWaitTransferActivity` 阻塞通知宿主；服务在传输开始时拿 `PARTIAL_WAKE_LOCK` + Wi-Fi 低延迟锁（API 29+ 用 `WIFI_MODE_FULL_LOW_LATENCY`，老系统回退 `WIFI_MODE_FULL_HIGH_PERF`），结束即释放；6 小时分支是续期兜底，真正的僵尸 id 由 core 的 300 秒空闲剪枝清掉；
+   - 传输期（尤其是接收文件）**强制切回活跃发现**：重新拿 `MulticastLock`、core 恢复全量组播/广播，直到传输结束才按前台/屏幕状态回到待命。这是性能窗口，不在这里省电；
+   - 监听放在前台服务而不是 Activity：系统「分享到飞梭」走的是独立透明 Activity，生命周期不经过 `MainActivity`，挂在界面上必然漏掉发送方向。
+4. **会话级前台服务通知**：
    - 启动具有 `foregroundServiceType="connectedDevice"` 的临时会话通知；
    - 通知文案明确提示：“`局域网待命中 · 锁屏状态下可正常接收`”，用户一眼可知运行状态并可一键停止服务。
-4. **网络状态动态自愈监听**：
+5. **网络状态动态自愈监听**：
    - 注册 `ConnectivityManager.NetworkCallback`，一旦手机连接至家庭/办公室 Wi-Fi，立即主动向局域网广播探测包，与电脑握手复联。
 
 ---
@@ -204,12 +208,19 @@ flowchart TB
 - **在线 TTL** 与间隔联动：`max(30s, interval × 3)`。下限 30 秒是为了容忍
   混合节奏的局域网：对端待命时每 10 秒发一包，而本机配 3 秒时旧下限
   20 秒只能容忍 1 次丢包，设备列表会反复闪烁。
-- **Android 待命节电**：App 退到后台后 `MulticastLock` 释放、组播/广播
-  目标全部跳过，只向信任库已知端点每 10 秒单播一次（`STANDBY_INTERVAL_SECS`，
-  与默认活跃档一致，避免节奏不匹配导致对端误判离线）。回前台时模式切换
-  会唤醒正在 sleep 的广播循环，立即恢复全量发现。
+- **Android 待命节电**：App 退到后台**或屏幕熄灭**后 `MulticastLock` 释放、
+  组播/广播目标全部跳过，只向信任库已知端点每 10 秒单播一次
+  （`STANDBY_INTERVAL_SECS`，与默认活跃档一致，避免节奏不匹配导致对端误判离线）。
+  回前台/亮屏时模式切换会唤醒正在 sleep 的广播循环，立即恢复全量发现。
   TCP 接收与 UDP 应答从不停，传输本身不节电。
-- 由于没有 CPU WakeLock，Doze 仍可能挂起传输（见 §3.2 的待改进项）。
+- **前台快扫**：打开 App 或进入配对页时请求 15~30 秒快扫窗口，间隔压到 3 秒。
+  优先级是 待命 > 快扫 > 配置值，快扫绝不作用于待命态；窗口只存运行时状态，
+  不写 `config.json`。
+- **空闲态零轮询**：审批等待用条件变量、过期清理 15 秒一轮、名册差分渲染；
+  待命期没有周期性 CPU 唤醒。
+- **传输期唤醒锁**：core 按 `transfer_id` 把进度流折算成 0↔1 并阻塞通知宿主，
+  服务据此在传输期间持有 `PARTIAL_WAKE_LOCK` + Wi-Fi 低延迟锁，并把发现模式强制拉回活跃（重新拿组播锁），结束即释放/回待命。
+  这是可靠性/性能保障，不是节电。
 
 ### 4.2 自连握手流程
 1. **广播阶段**：引擎按 `config.discovery_interval_secs` 发一轮签名信标（默认 10 秒，可调 3~30 秒）；
