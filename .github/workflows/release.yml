@@ -619,6 +619,31 @@ jobs:
             $attachUrl = "https://gitee.com/api/v5/repos/$owner/$repo/releases/$releaseId/attach_files"
             $failedUploads = @()
 
+            # Gitee 免费仓库的 Release 附件**总配额是 1 GB**，不是单文件限制。
+            # 历史版本每次都重传同样的三件套，40+ 个 release 累积下来配额
+            # 早已爆掉，表现为"Setup 传得上、后面的 APK / 绿色版全部
+            # 验证失败：文件大小已超出仓库附件配额：1 GB"。
+            # 上传当前版本之前，先删掉旧 release 的附件；只保留当前 tag
+            # 和上一个版本（便于回滚），更早的交给 GitHub 永久保存。
+            try {
+              $allReleases = Invoke-RestMethod -Uri "$releasesUrl`?access_token=$token&per_page=100" -Method Get
+              $sorted = @($allReleases | Sort-Object id -Descending)
+              $keepIds = @($releaseId)
+              if ($sorted.Count -gt 1) { $keepIds += $sorted[1].id }
+              $freed = 0
+              foreach ($rel in $sorted) {
+                if ($keepIds -contains $rel.id) { continue }
+                $oldAttaches = Invoke-RestMethod -Uri "$releasesUrl/$($rel.id)/attach_files`?access_token=$token" -Method Get
+                foreach ($att in @($oldAttaches)) {
+                  Invoke-RestMethod -Uri "$releasesUrl/$($rel.id)/attach_files/$($att.id)`?access_token=$token" -Method Delete
+                  $freed++
+                }
+              }
+              Write-Host "Gitee 旧附件清理完成：删除 $freed 个，释放仓库附件配额"
+            } catch {
+              Write-Warning "Gitee 旧附件清理失败（仍继续尝试上传）：$($_.Exception.Message)"
+            }
+
             foreach ($uploadFile in $filesToUpload) {
               $fileName = [System.IO.Path]::GetFileName($uploadFile)
 
