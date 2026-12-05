@@ -1,5 +1,7 @@
 # 飞梭 (Feisuo) — Agent 工作规约
 
+技能入口：先读 `skill-ops`，再读 `dev-commons`，再读 `app-desktop`（技能包 github.com/soldier-cv/skills）。
+
 ## 0. 项目定位
 
 飞梭 (Feisuo) 是一款面向 Windows 桌面端（Tauri v2 + Rust）与 Android 移动端（Kotlin + Rust Core JNI）的无感局域网文件传输工具。
