@@ -36,7 +36,7 @@
 2. **提交与推送纪律**：
    - 严禁未经用户明确指示擅自执行 `git commit` 或 `git push`。
    - Commit message 必须遵循 Conventional Commits 且必须使用规范中文动宾描述（如 `fix: 修复托盘唤出窗口状态`）。
-   - 验证命令：`git log -1 --pretty=%B`（检查最新一次提交说明）。
+   - 验证命令：`python3 scripts/check-commit-msg.py --range origin/main..HEAD`；clone 后 `git config core.hooksPath .githooks` 启用 commit-msg 钩子（规则源：skills dev-commons + app-desktop）。
 3. **界面文本纪律（华总 2026-11-16 定）**：
    - 严禁将实现思路、需求说明、技术原理解释文字直接堆到页面 UI 上；页面文案仅保留面向最终用户的状态、操作与明确错误提示。
    - 验证命令：`git grep -nE '本功能实现|为了满足需求|该功能基于|设计思路' ui/src/`（命中必须为 0）。

@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+ROOT="$(git rev-parse --show-toplevel)"
+exec python3 "$ROOT/scripts/check-commit-msg.py" "$1"
