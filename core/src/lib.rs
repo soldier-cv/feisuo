@@ -24,7 +24,7 @@ use tracing::info;
 
 pub use config::AppConfig;
 pub use config::{
-    resolve_app_dir, sanitize_device_name,
+    resolve_app_dir, sanitize_device_name, validate_device_name, DEFAULT_DEVICE_NAME,
     DEFAULT_DISCOVERY_PORT, DEFAULT_TRANSFER_PORT, DISCOVERY_MULTICAST_ADDR,
 };
 pub use discovery::{DiscoveredDevice, DiscoveryService};

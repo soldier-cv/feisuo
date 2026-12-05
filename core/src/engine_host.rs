@@ -246,16 +246,7 @@ pub fn set_device_name(handle: i64, raw: &str) -> std::result::Result<(), String
     let Some(engine) = engine_for_handle(handle) else {
         return Err("引擎未启动".to_string());
     };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("设备名称不能为空".to_string());
-    }
-    let cleaned = crate::config::sanitize_device_name(trimmed);
-    // 输入全是非法字符时, 消毒会退化成默认名 —— 必须报错而不是
-    // 静默把用户的设备改名成"飞梭设备"(那种"我明明改了却变回去"最费解)。
-    if cleaned == "飞梭设备" && trimmed != "飞梭设备" {
-        return Err("设备名称含有无效字符 (控制字符 / 纯空白)".to_string());
-    }
+    let cleaned = crate::config::validate_device_name(raw).map_err(str::to_string)?;
     let app_dir = engine.app_dir.clone();
     runtime().block_on(async {
         let mut cfg = engine.config.write().await;

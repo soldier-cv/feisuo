@@ -397,7 +397,7 @@ fn device_display_name() -> String {
         let tail: String = id.chars().skip(id.len().saturating_sub(6)).collect();
         return format!("飞梭-{}", tail);
     }
-    "飞梭设备".to_string()
+    DEFAULT_DEVICE_NAME.to_string()
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -423,21 +423,42 @@ fn android_build_model() -> Option<String> {
     None
 }
 
+/// 设备名消毒后为空时的兜底名。改它（含做多语言）只改这一处。
+pub const DEFAULT_DEVICE_NAME: &str = "飞梭设备";
+
+/// 去控制字符、trim、截 32 字符；结果可能为空。
+fn clean_device_name(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(32)
+        .collect()
+}
+
 /// 设备名会直接广播给局域网内其他设备, 必须消毒:
 /// 空串、控制字符、超长、纯空白都会让对端 UI 排版错乱。
 pub fn sanitize_device_name(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| !c.is_control() && *c != '\u{0}')
-        .collect::<String>()
-        .trim()
-        .to_string();
-    let trimmed: String = cleaned.chars().take(32).collect();
-    if trimmed.is_empty() {
-        "飞梭设备".to_string()
+    let cleaned = clean_device_name(raw);
+    if cleaned.is_empty() {
+        DEFAULT_DEVICE_NAME.to_string()
     } else {
-        trimmed
+        cleaned
     }
+}
+
+/// 用户改名入口用：消毒后为空就报错，不静默退回默认名。
+/// 判据是「消毒后是否为空」，不能拿结果去比默认名的文字——默认名一改或翻译就会失效。
+pub fn validate_device_name(raw: &str) -> std::result::Result<String, &'static str> {
+    if raw.trim().is_empty() {
+        return Err("设备名称不能为空");
+    }
+    let cleaned = clean_device_name(raw);
+    if cleaned.is_empty() {
+        return Err("设备名称含有无效字符 (控制字符 / 纯空白)");
+    }
+    Ok(cleaned)
 }
 
 /// 各平台默认的收件落盘目录。
@@ -568,6 +589,22 @@ fn directory_is_writable(dir: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn validate_device_name_rejects_empty_and_control_only() {
+        assert!(validate_device_name("   ").is_err());
+        assert!(validate_device_name("\u{1}\u{7}\n").is_err());
+        // 用户就想叫默认名时必须放行（旧实现靠比较默认名文字，这里是回归点）
+        assert_eq!(validate_device_name(DEFAULT_DEVICE_NAME).unwrap(), DEFAULT_DEVICE_NAME);
+        assert_eq!(validate_device_name(" 书房\n电脑 ").unwrap(), "书房电脑");
+    }
+
+    #[test]
+    fn sanitize_device_name_falls_back_to_default() {
+        assert_eq!(sanitize_device_name("\u{1}"), DEFAULT_DEVICE_NAME);
+        assert_eq!(sanitize_device_name(&"长".repeat(40)).chars().count(), 32);
+    }
+
     use super::*;
     use std::fs;
 

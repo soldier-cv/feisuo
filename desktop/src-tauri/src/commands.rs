@@ -1597,14 +1597,7 @@ pub async fn update_app_config(
         // 设备名会原样写进 config、广播给局域网内所有对端、并进入传输记录与日志。
         // 带 `\n` 的名字会让对端 UI 排版错乱, 还能在对端日志里伪造记录
         // (log injection)。只做 trim + 长度检查是不够的。
-        let cleaned = feisuo_core::sanitize_device_name(name);
-        if name.trim().is_empty() {
-            return Err("设备名称不能为空".into());
-        }
-        if cleaned == "飞梭设备" && name.trim() != "飞梭设备" {
-            return Err("设备名称含有无效字符 (控制字符 / 纯空白)".into());
-        }
-        next.device_name = cleaned;
+        next.device_name = feisuo_core::validate_device_name(name).map_err(str::to_string)?;
     }
     if let Some(ar) = patch.get("auto_receive").and_then(|v| v.as_bool()) {
         next.auto_receive = ar;
