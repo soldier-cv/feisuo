@@ -42,6 +42,10 @@ fn workflow_src(name: &str) -> String {
     read(&repo_root().join(".github").join("workflows").join(name))
 }
 
+fn woodpecker_src(name: &str) -> String {
+    read(&repo_root().join(".woodpecker").join(name))
+}
+
 fn android_main_dir() -> PathBuf {
     repo_root()
         .join("mobile")
@@ -276,62 +280,48 @@ fn stale_mirror_must_not_end_the_update_check() {
     );
 }
 
-/// Gitee 同步失败必须**可见**, 且不得留下"有 Release 无附件"的空壳。
+/// Gitee 同步必须等待 GitHub 产物就绪后再执行，避免留下空 Release。
 ///
-/// 客户端是 Gitee 优先的, 所以镜像不是一个可有可无的副本。
-/// 早先脚本无条件打印「上传完毕！」(curl 退出码都没看), 拿不到 Release id
-/// 也只 `Write-Warning` —— 而这两条路径都发生在 `continue-on-error` 里,
-/// 于是镜像可以长期半死不活, 客户端每次检查更新都命中它。
+/// 附件上传已经移到 Woodpecker 宿主脚本，GitHub Actions 不再持有上传逻辑。
+/// 因此这里守卫仓库内可验证的编排契约：tag 触发、等待非空附件、传入两端
+/// 仓库参数。上传脚本本身由宿主运维环境负责，并不能在本仓库的 Rust 测试中
+/// 假装已经覆盖其实现细节。
 #[test]
-fn gitee_mirror_must_verify_its_own_upload() {
-    let workflow = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join(".github")
-        .join("workflows")
-        .join("release.yml");
-    let yml = read(&workflow);
+fn gitee_mirror_pipeline_must_wait_for_verified_assets() {
+    let yml = woodpecker_src("gitee-sync.yaml");
 
+    // Gitee 附件同步已经从 GitHub Actions 迁移到 Woodpecker。本测试检查
+    // 当前真实入口，而不是继续寻找已经删除的旧 release.yml 步骤。
     let at = yml
-        .find("Sync Release to Gitee")
-        .expect("找不到 Gitee 同步步骤");
+        .find("gitee_release_sync.sh")
+        .expect("找不到 Woodpecker Gitee 同步脚本");
     // ⚠️ 不写固定字数窗口。这里曾经是 `take(9000)`，而 Gitee 步骤后来
     // 长到了 9200+ 字符（加超时、加旧附件清理、加源码附件跳过），末尾那句
     // `throw "未能获取到有效的 Gitee Release ID ..."` 正好被切在窗口之外 ——
     // 守卫于是报"缺 throw"，看起来像实现坏了，实际上坏的是守卫的窗口。
-    // Gitee 同步是 release.yml 的**最后一步**，取到文件末尾即可。
+    // 同步脚本调用是 Woodpecker 步骤的核心，取到文件末尾即可。
     let step: &str = &yml[at..];
 
     assert!(
-        step.contains("curl.exe"),
-        "Gitee 同步步骤里没有 curl 上传 —— 镜像结构变了? 客户端会一直报『没有附件』"
-    );
-    // curl 之后必须读退出码（定位于上传附件的最后一个 curl 调用）
-    let curl_at = step.rfind("curl.exe").expect("找不到 curl 调用");
-    let after: String = step[curl_at..].chars().take(1200).collect();
-    assert!(
-        after.contains("LASTEXITCODE"),
-        "curl 上传之后必须检查退出码 —— \
-         网络失败时附件根本没上传, 而 Release 已经建好了, \
-         客户端会报『发现新版本但没有附件』"
+        yml.contains("event: tag") && yml.contains("refs/tags/v*"),
+        "Gitee 附件同步必须由 v* tag 触发"
     );
     assert!(
-        after.contains("throw"),
-        "curl 失败必须 throw 而不是继续 —— \
-         continue-on-error 会把它藏起来, 镜像就成了有 Release 无附件的空壳"
+        yml.contains("GITEE_WAIT_ASSETS_SECONDS") && yml.contains("assets 非空"),
+        "Gitee 同步必须等待 GitHub Release 附件就绪，不能先建空壳"
     );
-
-    // 拿不到 release id 同样必须 throw
     assert!(
-        step.contains("未能获取到有效的 Gitee Release ID") && !step.contains("Write-Warning \"未能获取"),
-        "拿不到 Gitee Release ID 必须 throw —— \
-         只警告的话会留下一个客户端永远命中、却拿不到任何东西的 Release"
+        step.contains("--repo") && step.contains("--gitee-repo"),
+        "Gitee 同步脚本必须显式接收 GitHub 与 Gitee 仓库参数"
     );
-
-    // 没有 token 是**国内用户拿不到高速通道**, 不是可以忽略的小事
     assert!(
-        step.contains("::error::"),
-        "缺 GITEE_TOKEN 时必须用 ::error:: 标注 —— \
+        yml.contains("GITEE_ENV_FILE") && yml.contains("GH_TOKEN_FILE"),
+        "Gitee 同步凭据必须通过宿主只读文件注入，不能写入 workflow"
+    );
+    // 没有 token 是国内用户拿不到高速通道，不是可以忽略的小事。
+    assert!(
+        yml.contains("/host-secrets/gitee.env"),
+        "Gitee 凭据必须来自宿主 secrets 文件 —— \
          客户端 Gitee 优先, 没有镜像等于国内用户全程走常超时的 GitHub"
     );
 }
@@ -759,6 +749,7 @@ fn repo_identifiers_must_be_consistent_across_the_four_places() {
     let updater = updater_src();
     let sync = workflow_src("sync-gitee.yml");
     let release = workflow_src("release.yml");
+    let gitee_sync = woodpecker_src("gitee-sync.yaml");
     let checker = update_checker_src();
 
     // ---- 1) 附件名：updater 是权威（客户端按它匹配）----
@@ -809,11 +800,12 @@ fn repo_identifiers_must_be_consistent_across_the_four_places() {
         })
         .unwrap_or_else(|| panic!("updater.rs 里找不到 REPO_NAME"));
 
-    // 四处都应出现 owner/repo 这一对
+    // 客户端和镜像目标必须出现 owner/repo 这一对。
+    // release.yml 不再直接上传 Gitee 附件，GitHub Action 通过当前仓库上下文
+    // 发布，因此不能再要求它包含一个硬编码的仓库字符串。
     for (label, src) in [
         ("updater.rs", &updater),
         ("sync-gitee.yml", &sync),
-        ("release.yml", &release),
         ("UpdateChecker.kt", &checker),
     ] {
         assert!(
@@ -860,7 +852,13 @@ fn repo_identifiers_must_be_consistent_across_the_four_places() {
     assert!(
         sync.contains(&format!("gitee.com/{gitee_repo}")),
         "sync-gitee.yml 的推送目标与 updater.rs 的 Gitee 通道不一致 —— \
-         客户端查 gitee.com/{gitee_repo}, 而镜像推到别处"
+         客户端查 gitee.com/{gitee_repo}, 但同步目标无法从仓库配置确认"
+    );
+    assert!(
+        gitee_sync.contains("--repo")
+            && gitee_sync.contains("--gitee-repo")
+            && gitee_sync.contains("CI_REPO"),
+        "Woodpecker Gitee 同步必须把当前 GitHub 仓库和 Gitee 仓库显式传给同步脚本"
     );
     // 安卓端的 Gitee 通道是**手写的完整 URL**, 最容易在换仓库时被忘掉:
     // 桌面端更新正常、手机端永远停在旧版, 且日志里只有一句"已是最新"。

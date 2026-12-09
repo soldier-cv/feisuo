@@ -125,7 +125,7 @@ object ShareDispatcher {
      *
      * 按修改时间从旧到新丢弃，直到同时满足文件数与总字节数的上界。
      */
-    fun trimStaging(context: Context): Int {
+    fun trimStaging(context: Context, protectedPaths: Set<String> = emptySet()): Int {
         val dir = FeisuoRuntime.stagingDir(context)
         val files = dir.listFiles()?.filter { it.isFile }?.sortedBy { it.lastModified() }
             ?: return 0
@@ -133,6 +133,9 @@ object ShareDispatcher {
         var totalBytes = files.sumOf { it.length() }
         var dropped = 0
         for (f in files) {
+            // 当前分享批次的文件已经完成 URI 复制，不能为了满足上限又把
+            // 本批文件删掉；下次重试仍会继续裁剪旧文件。
+            if (f.absolutePath in protectedPaths) continue
             val overCount = files.size - dropped > MAX_PENDING_FILES
             val overBytes = totalBytes > MAX_PENDING_BYTES
             if (!overCount && !overBytes) break

@@ -13,6 +13,8 @@ import android.os.Parcelable
 import android.util.Log
 import android.widget.Toast
 import java.io.File
+import java.io.FileOutputStream
+import java.util.UUID
 
 /**
  * 飞梭 Android 系统原生"分享到飞梭"集成 Activity。
@@ -20,13 +22,13 @@ import java.io.File
  *
  * 关键实现约束（两条，缺一不可）：
  * 1. ACTION_SEND 附带的 URI 授权是 **Activity 作用域** 的，Activity 一旦
- *    finish()，系统立即回收授权。因此必须在 finish() 之前把字节流**同步**
- *    落盘到应用私有暂存区，绝不能"先 finish 再异步读取"。
- * 2. 但**推送绝不能放在主线程**：core 的 sendFiles 会阻塞等待一次真实
+ *    finish()，系统立即回收授权。因此必须在 finish() 之前把字节流落盘到
+ *    应用私有暂存区，绝不能"先 finish 再异步读取"。Activity 会保持存活，
+ *    但复制本身放到后台线程，授权在复制完成前仍然有效。
+ * 2. **复制和推送都不能放在主线程**：core 的 sendFiles 会阻塞等待一次真实
  *    文件传输（4 MiB 分块 + 30 秒 IO 超时，大文件可达数分钟）。放在
  *    onCreate 里就是必然 ANR，系统会直接杀掉进程，用户看到"分享后应用闪退"。
- *    所以拆成两段：主线程只做暂存（需要 URI 授权），随后立刻把推送
- *    交给后台线程。
+ *    所以整个解析、暂存、推送链路都交给后台线程，完成后再回主线程退出。
  *
  * @author xudong.hua,gemini
  * @since 2026-09-28 11:50 星期一
@@ -43,51 +45,38 @@ class ShareTargetActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        try {
-            val staged = stageIncomingShare(intent)
-            if (staged.isEmpty()) {
-                Toast.makeText(this, "没有识别到可分享的文件", Toast.LENGTH_SHORT).show()
-            } else {
-                Log.i(TAG, "已暂存 ${staged.size} 个系统分享文件，转后台推送至受信设备")
-                // 必须**真的**发出去。旧实现暂存完就 finish, 只弹一句
-                // "正在推送到电脑…", 而推送逻辑根本不存在 —— 用户看到提示后
-                // 再无下文, 文件永远躺在暂存目录里, 整个"分享到飞梭"等于没接上。
-                //
-                // 但推送必须离开主线程: 见类注释的约束 2。
-                val appContext = applicationContext
-                Thread({
-                    try {
-                        // 暂存区必须有上界: 目标电脑长期离线时, 失败的文件会
-                        // 一直堆积, 用户会在不知情的情况下把存储填满。
-                        // 裁剪放在后台线程, 避免 listFiles/delete 拖慢主线程。
-                        ShareDispatcher.trimStaging(appContext)
-                        when (val outcome = ShareDispatcher.dispatchStaged(staged)) {
-                            is ShareDispatcher.Outcome.Sent ->
-                                toast(appContext, "已发送 ${outcome.count} 个文件到 ${outcome.targetName}")
+        val shareIntent = intent
+        val appContext = applicationContext
+        Thread({
+            try {
+                // Activity 保持存活直到这里结束，因此 contentResolver 的 URI
+                // 授权仍然有效；大文件复制不会阻塞主线程。
+                val staged = stageIncomingShare(shareIntent)
+                if (staged.isEmpty()) {
+                    toast(appContext, "没有识别到可分享的文件")
+                } else {
+                    Log.i(TAG, "已暂存 ${staged.size} 个系统分享文件，转后台推送至受信设备")
+                    // 暂存区必须有上界，但本次刚复制好的文件不能被裁剪掉。
+                    ShareDispatcher.trimStaging(appContext, staged.toSet())
+                    when (val outcome = ShareDispatcher.dispatchStaged(staged)) {
+                        is ShareDispatcher.Outcome.Sent ->
+                            toast(appContext, "已发送 ${outcome.count} 个文件到 ${outcome.targetName}")
 
-                            is ShareDispatcher.Outcome.Deferred ->
-                                // 说清楚会怎样: 文件已留存, 且引擎会在网络恢复
-                                // 或引擎就绪时自动重试(ShareDispatcher.retryPending)。
-                                toast(appContext, "${outcome.reason}；${staged.size} 个文件已暂存，电脑上线后会自动重发")
+                        is ShareDispatcher.Outcome.Deferred ->
+                            toast(appContext, "${outcome.reason}；${staged.size} 个文件已暂存，电脑上线后会自动重发")
 
-                            is ShareDispatcher.Outcome.Failed ->
-                                // 同样是真的: 守护服务会重试, 不是空头承诺。
-                                toast(appContext, "发送失败：${outcome.reason}；文件已暂存，电脑上线后会自动重发")
-                        }
-                    } catch (e: Throwable) {
-                        Log.e(TAG, "后台推送异常: ${e.message}", e)
-                        toast(appContext, "推送失败：${e.message}")
+                        is ShareDispatcher.Outcome.Failed ->
+                            toast(appContext, "发送失败：${outcome.reason}；文件已暂存，电脑上线后会自动重发")
                     }
-                }, "feisuo-share-dispatch").apply { isDaemon = true }.start()
+                }
+            } catch (e: Throwable) {
+                Log.e(TAG, "后台处理分享内容失败: ${e.message}", e)
+                toast(appContext, "分享失败：${e.message}")
+            } finally {
+                // 暂存完成后才释放 URI 授权；Toast 已按顺序排在退出之前。
+                mainHandler.post { finish() }
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "处理分享内容失败: ${e.message}", e)
-            Toast.makeText(this, "分享失败: ${e.message}", Toast.LENGTH_LONG).show()
-        } finally {
-            // 授权在 finish() 后即失效, 所以暂存必须在退出前完成;
-            // 推送已交给后台线程, 文件在磁盘上, 不再需要 URI 授权。
-            finish()
-        }
+        }, "feisuo-share-dispatch").apply { isDaemon = true }.start()
     }
 
     /** 线程安全的 Toast: 后台线程不能直接弹, 必须切回主线程 */
@@ -123,11 +112,11 @@ class ShareTargetActivity : Activity() {
         }
 
         val staged = mutableListOf<String>()
-        for (uri in uris.take(MAX_SHARED_FILES)) {
+        for ((index, uri) in uris.take(MAX_SHARED_FILES).withIndex()) {
             // 单个文件失败不应中断整批分享, 故这里不使用 run/continue,
             // 也不用在 inline lambda 里 break/continue (Kotlin 2.x 需显式开启实验特性)
             val target = try {
-                stageOne(uri, stagingDir)
+                stageOne(uri, stagingDir, index)
             } catch (e: Exception) {
                 Log.e(TAG, "暂存文件失败: $uri -> ${e.message}")
                 null
@@ -140,16 +129,44 @@ class ShareTargetActivity : Activity() {
     }
 
     /** 暂存单个分享项, 返回落盘文件; 读取失败时抛异常交给调用方处理 */
-    private fun stageOne(uri: Uri, stagingDir: File): File {
-        val target = File(stagingDir, resolveDisplayName(uri))
+    private fun stageOne(uri: Uri, stagingDir: File, ordinal: Int): File {
+        val target = uniqueTarget(stagingDir, resolveDisplayName(uri), ordinal)
+        val part = File(stagingDir, ".${target.name}.${UUID.randomUUID()}.part")
         val input = contentResolver.openInputStream(uri)
             ?: throw IllegalStateException("无法读取内容流")
-        input.use { stream ->
-            target.outputStream().use { output ->
-                stream.copyTo(output)
+        try {
+            input.use { stream ->
+                FileOutputStream(part).use { output ->
+                    stream.copyTo(output)
+                    output.fd.sync()
+                }
+            }
+            if (!part.renameTo(target)) {
+                throw IllegalStateException("提交暂存文件失败")
+            }
+            return target
+        } catch (e: Exception) {
+            runCatching { part.delete() }
+            runCatching { target.delete() }
+            throw e
+        }
+    }
+
+    /** 保留原始显示名，同时避免历史暂存或同批同名文件互相覆盖。 */
+    private fun uniqueTarget(stagingDir: File, rawName: String, ordinal: Int): File {
+        val base = File(stagingDir, rawName)
+        if (!base.exists()) return base
+        val stem = base.nameWithoutExtension
+        val ext = base.extension.takeIf { it.isNotEmpty() }?.let { ".${it}" }.orEmpty()
+        var n = 2
+        while (true) {
+            val candidate = File(stagingDir, "$stem ($n)$ext")
+            if (!candidate.exists()) return candidate
+            n += 1
+            if (n == Int.MAX_VALUE) {
+                return File(stagingDir, "shared_${System.currentTimeMillis()}_${ordinal}_${UUID.randomUUID()}$ext")
             }
         }
-        return target
     }
 
     private fun extractSingleUri(intent: Intent): Uri? =

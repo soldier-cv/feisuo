@@ -233,6 +233,29 @@ fn share_dispatch_runs_off_the_main_thread() {
         "分享流程必须真正调用推送逻辑 —— 旧实现只暂存不发送, \
          整个'分享到飞梭'等于没接上"
     );
+    let on_create = src
+        .find("override fun onCreate(")
+        .expect("ShareTargetActivity 缺少 onCreate");
+    let thread_at = src[on_create..]
+        .find("Thread({")
+        .map(|i| on_create + i)
+        .expect("分享流程必须创建后台线程");
+    let stage_at = src[on_create..]
+        .find("stageIncomingShare(")
+        .map(|i| on_create + i)
+        .expect("分享流程必须暂存 URI 内容");
+    assert!(
+        stage_at > thread_at,
+        "stageIncomingShare 必须在后台线程内调用，大文件分享不能阻塞主线程"
+    );
+    assert!(
+        src.contains(".part") && src.contains("renameTo(target)"),
+        "分享暂存必须先写 .part 临时文件，再原子提交最终文件名"
+    );
+    assert!(
+        src.contains("uniqueTarget(") && src.contains("UUID.randomUUID()"),
+        "分享暂存必须为同名文件生成唯一落点，不能互相覆盖"
+    );
 }
 
 /// 提示里承诺的"稍后重试"必须有对应实现。
