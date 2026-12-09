@@ -2523,6 +2523,14 @@ impl TransferServer {
                 &file_paths,
             );
         }
+        // 发起时 `begin_transfer_record` 写进库的是清单里的相对路径；
+        // 这里把真实落盘绝对路径补回去。漏掉这一步的话，记录页「定位文件」
+        // 拿到的是相对路径，点下去只会弹「目标文件及其所在目录不存在」。
+        if let Err(e) =
+            trust_store.fill_transfer_record_paths(&manifest.transfer_id, &file_paths)
+        {
+            tracing::warn!("补写接收记录落盘路径失败: {}", e);
+        }
 
         info!(
             "Batch transfer completed and fully verified ({} bytes)",

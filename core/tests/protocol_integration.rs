@@ -3325,6 +3325,92 @@ fn test_transfer_record_starts_at_launch_and_settles() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 回归守卫: 成功接收的记录必须带上**真实落盘绝对路径**，定位文件才找得到。
+///
+/// 「发起即记账」之前，记录是在收尾时用 `add_transfer_record` 写的，传进去的
+/// 就是真实路径。改成 `begin` + `finish` 之后，`begin` 写的是清单里的相对路径
+/// （接收方当时还不知道最终落点），而 `finish` 刻意不碰 `file_paths` ——
+/// 漏掉补写这一步，记录页「定位文件」拿到相对路径，点下去必然失败。
+#[test]
+fn test_completed_receive_record_carries_absolute_paths() {
+    let dir = temp_dir("history-paths");
+    let store = TrustStore::open_at(dir.join("trust_store.db")).unwrap();
+
+    // 接收发起: 手上只有发送方清单里的相对路径
+    store
+        .begin_transfer_record(
+            "tid-paths",
+            "报表/1月.csv",
+            "recv",
+            "sender",
+            "peer",
+            "127.0.0.1",
+            100,
+            &["报表/1月.csv".to_string()],
+            500,
+            30,
+        )
+        .unwrap();
+    assert_eq!(
+        store.list_transfer_records(10).unwrap()[0].file_paths,
+        vec!["报表/1月.csv".to_string()],
+        "发起时确实只有相对路径"
+    );
+
+    // 收口本身不动路径字段
+    let metrics = feisuo_core::security::TransferMetrics {
+        declared_size: 100,
+        ..Default::default()
+    };
+    store
+        .finish_transfer_record_by_transfer_id("tid-paths", "completed", 100, metrics, None)
+        .unwrap();
+    assert_eq!(
+        store.list_transfer_records(10).unwrap()[0].file_paths,
+        vec!["报表/1月.csv".to_string()],
+        "finish 只更新终态，路径字段靠成功分支补写"
+    );
+
+    // server.rs 成功分支补写真实落盘路径
+    let absolute = "C:/Users/test/feisuo/报表/1月 (1).csv".to_string();
+    let changed = store
+        .fill_transfer_record_paths("tid-paths", &[absolute.clone()])
+        .unwrap();
+    assert_eq!(changed, 1);
+    let rows = store.list_transfer_records(10).unwrap();
+    assert_eq!(rows[0].status, "completed", "补写路径不能改写终态");
+    assert_eq!(
+        rows[0].file_paths,
+        vec![absolute],
+        "定位文件必须拿到绝对路径"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 结构性守卫: 接收成功路径必须真的调用补写方法。
+/// 光有 `fill_transfer_record_paths` 这个方法但没人调用，上面的数据测试照样全绿。
+#[test]
+fn receive_success_path_must_fill_landing_paths() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("transport")
+        .join("server.rs");
+    let code = std::fs::read_to_string(&src)
+        .unwrap_or_else(|e| panic!("读取 {} 失败: {}", src.display(), e));
+
+    // 成功收口那一段: 从计算 file_paths 到最终日志
+    let at = code
+        .find("let file_paths: Vec<String> = if !staged_paths.is_empty()")
+        .expect("找不到成功收口时的真实路径计算");
+    let window: String = code[at..].chars().take(4000).collect();
+    assert!(
+        window.contains("fill_transfer_record_paths("),
+        "接收成功路径必须把真实落盘路径补写回记录，\
+         否则记录页「定位文件」点下去永远找不到文件"
+    );
+}
+
 #[test]
 fn test_stale_running_records_are_failed_on_reopen() {
     let dir = temp_dir("history-stale");

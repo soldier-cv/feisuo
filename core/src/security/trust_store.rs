@@ -1393,6 +1393,34 @@ impl TrustStore {
         Ok(changed as u32)
     }
 
+    /// 传输收尾后补写**真实落盘路径**。
+    ///
+    /// `begin_transfer_record` 建行时还不知道文件最终落到哪：接收侧当时
+    /// 手上有的是发送方清单里的 `relative_path`（相对路径，断点续传还可能
+    /// 改写成 `报表 (1).csv`），真实绝对路径要等全部文件提交完成才算得出来。
+    /// 而 `finish_transfer_record_by_transfer_id` 只更新状态与度量、刻意不碰
+    /// `file_paths`，所以成功分支必须显式补写一次 —— 否则记录页「定位文件」
+    /// 拿到的是相对路径，点下去永远找不到文件（发起即记账那次改动的回归）。
+    ///
+    /// 只影响按 `transfer_id` 找到的行；建行失败的兜底新行没有 transfer_id，
+    /// 不会被这里覆盖。
+    pub fn fill_transfer_record_paths(
+        &self,
+        transfer_id: &str,
+        file_paths: &[String],
+    ) -> Result<u32> {
+        if transfer_id.is_empty() || file_paths.is_empty() {
+            return Ok(0);
+        }
+        let paths_json = serde_json::to_string(file_paths).unwrap_or_else(|_| "[]".to_string());
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE transfer_history SET file_paths = ?1 WHERE transfer_id = ?2",
+            params![paths_json, transfer_id],
+        )?;
+        Ok(changed as u32)
+    }
+
     /// 把上次进程留下的 `running` 行收成 `failed`。
     ///
     /// 进程被强杀 / 断电时收尾逻辑根本没有机会跑。不处理的话，那些行

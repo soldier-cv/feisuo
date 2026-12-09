@@ -519,8 +519,22 @@ pub async fn open_receive_folder(state: State<'_, AppState>) -> Result<(), Strin
 }
 
 #[tauri::command]
-pub fn open_path_in_folder(path: String) -> Result<(), String> {
-    let p = std::path::Path::new(&path);
+pub async fn open_path_in_folder(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<(), String> {
+    let raw = std::path::Path::new(&path);
+    let resolved = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        // 历史记录里存的是发送方清单的相对路径（发起即记账那次改动留下的），
+        // 按当前接收目录解析，否则「定位文件」永远找不到文件。
+        // 相对路径逐段校验，禁止 `..` / 盘符逃逸接收目录。
+        PathManager::validate_relative_subpath(&path)
+            .map_err(|e| format!("历史记录路径不合法: {e}"))?;
+        state.engine.config.read().await.receive_dir.join(raw)
+    };
+    let p = resolved.as_path();
     if p.exists() {
         open_in_explorer(p)
     } else if let Some(parent) = p.parent() {
