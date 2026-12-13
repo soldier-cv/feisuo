@@ -29,17 +29,23 @@ pub fn parse_sha256sums(text: &str, asset_name: &str) -> Option<String> {
     if want.is_empty() {
         return None;
     }
-    for raw in text.lines() {
+    let clean = text.trim_start_matches('\u{FEFF}');
+    for raw in clean.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let mut parts = line.split_whitespace();
-        let hash = parts.next()?.trim().to_ascii_lowercase();
+        let Some((hash_part, rest)) = line.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let hash = hash_part.trim().to_ascii_lowercase();
         if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
             continue;
         }
-        let mut name = parts.next()?.trim();
+        let mut name = rest.trim();
+        if name.is_empty() {
+            continue;
+        }
         if let Some(s) = name.strip_prefix('*') {
             name = s.trim();
         }
@@ -170,6 +176,23 @@ mod tests {
         let hex = sha256_file(&path).unwrap();
         verify_update_package(&path, Some(&hex)).unwrap();
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn parse_sums_handles_bom_crlf_orphan_hash_and_prefixes() {
+        let text = concat!(
+            "\u{FEFF}1111111111111111111111111111111111111111111111111111111111111111  ./Feisuo-Setup-x64.exe\r\n",
+            "2222222222222222222222222222222222222222222222222222222222222222\r\n",
+            "3333333333333333333333333333333333333333333333333333333333333333  publish\\Feisuo-win-x64.exe\r\n",
+        );
+        assert_eq!(
+            parse_sha256sums(text, "Feisuo-Setup-x64.exe").as_deref(),
+            Some("1111111111111111111111111111111111111111111111111111111111111111")
+        );
+        assert_eq!(
+            parse_sha256sums(text, "Feisuo-win-x64.exe").as_deref(),
+            Some("3333333333333333333333333333333333333333333333333333333333333333")
+        );
     }
 
     #[test]

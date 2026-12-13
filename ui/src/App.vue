@@ -4210,18 +4210,22 @@ async function syncEngineStatus() {
   }
 }
 
+let localLoadSeq = 0;
+
 async function loadLocalFiles(subPath?: string) {
+  const seq = ++localLoadSeq;
   isLoadingLocal.value = true;
   localMessage.value = "";
+  const append = subPath === undefined && localLoadMorePending;
   try {
     const relPath = subPath ?? localPath.value;
-    const append = subPath === undefined && localLoadMorePending;
     const listing = await FeisuoBridge.listDirectoryFiles({
       volume: localVolume.value,
       rel_path: relPath,
       offset: append ? localDiskFiles.value.length : 0,
       limit: 0,
     });
+    if (seq !== localLoadSeq) return;
     localLoadMorePending = false;
     // "加载更多"要追加而不是替换 —— 替换会把用户已选中的文件清掉
     if (append) {
@@ -4238,13 +4242,9 @@ async function loadLocalFiles(subPath?: string) {
     localTruncated.value = listing.truncated;
     localTotal.value = listing.total;
     // 卷列表每次都按这次应答覆盖，包括空数组。
-    //
-    // 早先「只在非空时写入」会把上一轮的盘符留在下拉里。收件目录模式
-    // 或这台机器当前没有可浏览的盘时，用户仍能点到那个盘，请求却已经
-    // 不在卷模式里。右栏已经按「空也要写」处理，左栏必须同一套。
     localVolumes.value = listing.volumes ?? [];
     localMessage.value = localDiskFiles.value.length === 0
-      ? "该目录下没有可发送的文件（文件夹要进入后再选里面的文件）。"
+      ? "该目录下暂无文件或文件夹。"
       : listing.truncated
         ? `共 ${listing.total} 项，已显示 ${localDiskFiles.value.length} 项`
         : "";
@@ -4254,11 +4254,17 @@ async function loadLocalFiles(subPath?: string) {
       shuttleBookmarks.recordRecent(localVolume.value, listing.current_path);
     }
   } catch (e) {
+    if (seq !== localLoadSeq) return;
     localLoadMorePending = false;
-    localDiskFiles.value = [];
+    if (!append) {
+      localDiskFiles.value = [];
+      selectedLocalNames.value.clear();
+    }
     localMessage.value = FeisuoBridge.describeError(e, "读取本机目录失败");
   } finally {
-    isLoadingLocal.value = false;
+    if (seq === localLoadSeq) {
+      isLoadingLocal.value = false;
+    }
   }
 }
 
@@ -4365,7 +4371,12 @@ function onRootTokenPick(side: "local" | "remote", token: string) {
     volRef.value = place.volume;
     pathRef.value = "";
     parentRef.value = null;
-    if (side === "local") selectedLocalNames.value.clear();
+    if (side === "local") {
+      selectedLocalNames.value.clear();
+    } else {
+      selectedRemoteNames.value.clear();
+      if (store.selectedDeviceId) remoteBrowseInitializedForDevice.value = store.selectedDeviceId;
+    }
     void (side === "local" ? loadLocalFiles(place.rel_path) : loadRemoteFiles(place.rel_path));
     return;
   }
@@ -4373,7 +4384,12 @@ function onRootTokenPick(side: "local" | "remote", token: string) {
   volRef.value = volume;
   pathRef.value = "";
   parentRef.value = null;
-  if (side === "local") selectedLocalNames.value.clear();
+  if (side === "local") {
+    selectedLocalNames.value.clear();
+  } else {
+    selectedRemoteNames.value.clear();
+    if (store.selectedDeviceId) remoteBrowseInitializedForDevice.value = store.selectedDeviceId;
+  }
   void (side === "local" ? loadLocalFiles("") : loadRemoteFiles(""));
 }
 
@@ -4527,10 +4543,22 @@ function localBrowseBase(): string {
   return localInfo.receive_dir.replace(/[\\/]+$/, "");
 }
 
+/** 安全拼接本机绝对路径，避免 Windows 根卷 C:\ 拼出双反斜杠或 POSIX 根 / 拼出 //。 */
+function joinLocalPath(base: string, rel: string): string {
+  const sep = base.includes("\\") ? "\\" : "/";
+  const cleanRel = rel.replace(/^[\\/]+/, "").split("/").join(sep);
+  if (!cleanRel) return base;
+  return base.endsWith("\\") || base.endsWith("/") ? base + cleanRel : base + sep + cleanRel;
+}
+
 /** 本机选中项用"相对落盘根目录的完整路径"作 key, 与右栏保持一致 */
 function localEntryKey(item: { name: string }): string {
   return localPath.value ? `${localPath.value}/${item.name}` : item.name;
 }
+
+let remoteLoadSeq = 0;
+/** 记录已由 bootstrap 或用户显式选定浏览模式的设备 ID，避免把用户切到的「收件箱」强行弹回磁盘。 */
+const remoteBrowseInitializedForDevice = ref("");
 
 async function loadRemoteFiles(subPath?: string) {
   const dev = store.selectedDevice;
@@ -4539,31 +4567,21 @@ async function loadRemoteFiles(subPath?: string) {
     remoteMessage.value = "请先在左侧选择一个对端设备。";
     return;
   }
-  // 请求发出去之后用户可能已经换了设备。回来时对不上就整份丢掉：
-  // 写进去的话，右栏文件、路径、盘符都属于上一台，地址栏却写着这一台的名字。
+  const seq = ++remoteLoadSeq;
   const deviceId = dev.device_id;
   isLoadingRemote.value = true;
   remoteMessage.value = "";
-  // 要码之后会递归重试。外层不能在重试还没回来时把转圈关掉，
-  // 但也不能靠「码还在不在」判断 —— 成功后码会被清掉，取消时码本来就是空的。
   let retrying = false;
-  // ---- 自愈：不要静默落到收件目录去 ----
-  //
-  // 卷下拉里有内容 = 对端**已经声明支持**真实卷浏览。此时若 `remoteVolume`
-  // 却是空的，说明 `bootstrapRemoteBrowseMode` 在设备列表还没刷新完时提前
-  // return 了（`store.selectedDevice` 此刻还是 undefined）。
-  //
-  // 不检查就直接把空 volume 发出去，服务端会按"根 = 收件目录"处理，于是：
-  //   · 面包屑根从盘符变成收件目录，用户以为功能坏了；
-  //   · 真的去点子目录时撞上路径解析的 Windows 前缀问题，
-  //     报一个跟"路径逃逸"毫无关系的错。
-  // 直接恢复卷模式，比事后解释清楚得多。
-  //
-  // ⚠️ 这里**不是**"兼容旧版本"：空 volume 的语义是"根 = 本机的收件目录"，
-  // 那是 `receive_dir` 配的那个路径，是正常功能。两者的区别只是**根在哪**。
-  if (!remoteVolume.value && remoteVolumes.value.length > 0) {
+  // 仅当该设备尚未初始化浏览模式时自愈到卷模式；用户显式切换到「收件箱」后不再覆盖。
+  if (
+    !remoteVolume.value &&
+    remoteVolumes.value.length > 0 &&
+    remoteBrowseInitializedForDevice.value !== deviceId
+  ) {
     remoteVolume.value = VOLUME_ANY;
   }
+  const requestedVolume = remoteVolume.value;
+  const append = subPath === undefined && remoteLoadMorePending;
   try {
     // 离线设备没有实时 IP/端口；先提示而不是拿空地址去连（§3.8）
     if (!targetEndpoint.value) {
@@ -4574,26 +4592,22 @@ async function loadRemoteFiles(subPath?: string) {
     if (targetEndpoint.value.offline) {
       remoteMessage.value = "目标设备当前离线，下面是本地缓存的收件目录视图，刷新可能失败。";
     }
-    // 面包屑跳转时用显式目标路径; 刷新 / 加载更多时沿用当前状态
     const relPath = subPath ?? remotePath.value;
-    const append = subPath === undefined && remoteLoadMorePending;
     const listing = await FeisuoBridge.listRemoteFiles(
       targetEndpoint.value.ip,
       targetEndpoint.value.port,
       {
-        volume: remoteVolume.value,
+        volume: requestedVolume,
         rel_path: relPath,
         offset: append ? remoteDiskFiles.value.length : 0,
         limit: 0, // 0 = 服务端默认单页条数
         grant_code: remoteGrantCode.value,
       }
     );
-    if (store.selectedDeviceId !== deviceId) return;
+    if (store.selectedDeviceId !== deviceId || seq !== remoteLoadSeq) return;
+    remoteBrowseInitializedForDevice.value = deviceId;
     remoteLoadMorePending = false;
-    // 浏览已通过（说明这次带了码或对端是永久信任）—— 清掉码，
-    // 下次再需要时重新弹。
     remoteGrantCode.value = "";
-    // "加载更多"要追加而不是替换 —— 替换会把用户已选中的文件清掉
     if (append) {
       const seen = new Set(remoteDiskFiles.value.map((f) => f.name));
       for (const f of listing.files) {
@@ -4608,28 +4622,17 @@ async function loadRemoteFiles(subPath?: string) {
     remoteTruncated.value = listing.truncated;
     remoteTotal.value = listing.total;
     remoteVolumeMode.value = listing.volumeMode;
-    // 服务端回显真实卷（我们可能发的是通配 `*`）。不接住它的话，
-    // 地址栏会一直显示 `*`，用户无法确认自己在哪个盘上。
     if (listing.volumeMode && listing.volume) {
       remoteVolume.value = listing.volume;
     }
-    // 卷列表每次都按这次应答覆盖，包括空数组。
-    //
-    // 早先「只在非空时写入」是想省一次赋值：服务端在卷模式里每次都会带回
-    // 当前可访问的盘，空数组只出现在收件目录模式。但换设备时下拉不会跟着清，
-    // 于是上一台的 C/D 盘留在这一台的地址栏里。用户点那个盘，请求发到新设备，
-    // 要么打开一个碰巧同名的盘，要么报「未知的卷」。
-    // 常用位置已经按「空也要写」处理，卷列表必须同一套。
-    remoteVolumes.value = listing.volumes;
+    // 兼容旧服务端（收件箱模式回空数组）与新服务端（全量回卷列表）：
+    // 若用户主动切到收件箱且服务端未回卷列表，保留同设备已有卷缓存以便随时切回磁盘。
+    if (listing.volumes.length > 0 || requestedVolume !== "") {
+      remoteVolumes.value = listing.volumes;
+    }
     remotePlaces.value = listing.places ?? [];
-    // 对端不支持真实卷，但我们已经在卷模式 → 退回 1.x 语义并说清楚。
-    // 静默退回会让用户以为"这台设备的 C 盘是空的"。
-    //
-    // 判据用 `remoteVolumes.length > 0` 而不是 `remoteVolume.value`：
-    // 后者在"本来就没设卷"的情况下也是空，于是**最需要解释的那种降级
-    // 恰好一句都不说** —— 面包屑悄悄从 "C:\" 变成"落盘目录"，
-    // 用户完全不知道发生了什么。
-    if (!listing.volumeMode && (remoteVolume.value || remoteVolumes.value.length > 0)) {
+    // 仅在请求真实卷却被对端退回收件目录时给出降级提示；用户主动点「收件箱」属正常浏览。
+    if (!listing.volumeMode && requestedVolume !== "") {
       const hadVolumes = remoteVolumes.value.length > 0;
       remoteVolume.value = "";
       remoteMessage.value = hadVolumes
@@ -4643,8 +4646,6 @@ async function loadRemoteFiles(subPath?: string) {
           ? `共 ${listing.total} 项，已显示 ${remoteDiskFiles.value.length} 项`
           : "";
     }
-    // 换目录后原有选择不再有意义, 全部清掉
-    // （"加载更多"是同一目录，不能清）
     if (!append) {
       selectedRemoteNames.value.clear();
       shuttleBookmarks.recordRecent(
@@ -4654,32 +4655,26 @@ async function loadRemoteFiles(subPath?: string) {
       );
     }
   } catch (e) {
-    if (store.selectedDeviceId !== deviceId) return;
+    if (store.selectedDeviceId !== deviceId || seq !== remoteLoadSeq) return;
     remoteLoadMorePending = false;
-    remoteDiskFiles.value = [];
+    if (!append) {
+      remoteDiskFiles.value = [];
+      selectedRemoteNames.value.clear();
+    }
     const denied = parseBrowseFailure(e, "无法浏览对端目录");
     const msg = denied.message;
-    // 「每次匹配码」等级下浏览失败 = 需要出示码（§2.3）。
-    // 认的是结构化字段。文案里的「匹配码」只留给还没升级的旧桌面端。
-    // 认对端给的信号，不认本机花名册上的信任等级。
-    // 花名册可能还是上一次的「永久信任」，对端已经改成每次匹配码。
-    // 用本地等级当门槛，用户只会看到一句失败，不知道该去对方窗口抄码。
     if (denied.grantCodeRequired) {
       const entered = await promptGrantCodeFromPeer(dev.device_name, "浏览它的文件", msg);
-      // 抄码期间换了设备：码是给上一台的，不能拿去打开这一台的目录。
-      if (store.selectedDeviceId !== deviceId) return;
+      if (store.selectedDeviceId !== deviceId || seq !== remoteLoadSeq) return;
       if (entered) {
         remoteGrantCode.value = entered;
-        // 重试自己会管加载状态。这里先返回，finally 里不能把转圈关掉 ——
-        // 否则用户在重试还没回来时又能点刷新，两份目录抢着写右栏。
         retrying = true;
         return loadRemoteFiles(subPath);
       }
     }
     remoteMessage.value = msg;
   } finally {
-    // 换了设备，或正在用刚抄的码重试：加载状态留给当前那次请求。
-    if (store.selectedDeviceId === deviceId && !retrying) {
+    if (store.selectedDeviceId === deviceId && seq === remoteLoadSeq && !retrying) {
       isLoadingRemote.value = false;
     }
   }
@@ -5950,6 +5945,11 @@ function onShuttleRowDragStart(
   side: "local" | "remote",
   item: { name: string; is_dir: boolean }
 ) {
+  if (side === "remote" && item.is_dir && !remoteSupportsFolderPull.value) {
+    showToast("对方版本较旧，不支持整夹取回，请进入文件夹选择文件", true);
+    e.preventDefault();
+    return;
+  }
   if (isConcurrencyFull.value) {
     showToast(`当前已有 ${runningCount.value} 个传输任务在运行，已达并发上限`, true);
     e.preventDefault();
@@ -6018,8 +6018,7 @@ async function onShuttlePaneDrop(e: DragEvent, side: "local" | "remote") {
   if (drag.side === "local") {
     // 左 → 右：发送到对方**当前地址栏目录**（仅处理本次拖拽快照，不误清其余勾选）
     const base = localBrowseBase();
-    const sep = base.includes("\\") ? "\\" : "/";
-    const paths = drag.names.map((rel) => base + sep + rel.split("/").join(sep));
+    const paths = drag.names.map((rel) => joinLocalPath(base, rel));
     await sendPathsIntoRemote(paths, drag.names);
   } else {
     // 右 → 左：直接传入本次拖拽的条目快照，不借用也不覆写整栏选择集合
@@ -6983,6 +6982,7 @@ function openRemoteBookmark(bm: PaneBookmarkEntry) {
   remotePath.value = "";
   remoteParentPath.value = null;
   selectedRemoteNames.value.clear();
+  remoteBrowseInitializedForDevice.value = dev.device_id;
   void loadRemoteFiles(bm.relPath);
 }
 
@@ -7010,14 +7010,11 @@ function closeFilePreview() {
 
 async function openLocalFilePreview(item: { name: string; is_dir: boolean; size_formatted: string }) {
   if (item.is_dir) return;
-  const base = localBrowseBase();
-  const sep = base.includes("\\") ? "\\" : "/";
-  const rel = localEntryKey(item);
-  const absPath = base + sep + rel.split("/").join(sep);
+  const absPath = joinLocalPath(localBrowseBase(), localEntryKey(item));
   const seq = ++filePreviewSeq;
   filePreviewLoading.value = true;
   filePreviewState.value = {
-    kind: "text",
+    kind: PREVIEWABLE_IMAGE_EXT.test(item.name) ? "image" : "text",
     fileName: item.name,
     size: 0,
     truncated: false,
@@ -7057,15 +7054,15 @@ async function openLocalFilePreview(item: { name: string; is_dir: boolean; size_
 
 function cacheDirPreviewStats(expanded: RootExpansion[]) {
   const base = localBrowseBase().replace(/[\\/]+$/, "");
+  const volScope = localVolume.value || "INBOX";
   const next = new Map(localDirPreviewStats.value);
   for (const exp of expanded) {
     if (!exp.isDir) continue;
     const normPath = exp.path.replace(/\\/g, "/");
     const normBase = base.replace(/\\/g, "/");
-    const rel = normPath.toLowerCase().startsWith(normBase.toLowerCase() + "/")
-      ? normPath.slice(normBase.length + 1)
-      : exp.path;
-    next.set(rel, { fileCount: exp.fileCount, totalBytes: exp.totalBytes });
+    if (!normPath.toLowerCase().startsWith(normBase.toLowerCase() + "/")) continue;
+    const rel = normPath.slice(normBase.length + 1);
+    next.set(`${volScope}::${rel}`, { fileCount: exp.fileCount, totalBytes: exp.totalBytes });
   }
   localDirPreviewStats.value = next;
 }
@@ -7088,7 +7085,8 @@ const localSelectionSummaryText = computed(() =>
       selectedLocalNames.value,
       localDiskFiles.value,
       localEntryKey,
-      localDirPreviewStats.value
+      localDirPreviewStats.value,
+      localVolume.value || "INBOX"
     )
   )
 );
@@ -7161,8 +7159,7 @@ async function shuttleSend() {
   if (selectedLocalNames.value.size === 0) return;
   const sourceKeys = Array.from(selectedLocalNames.value);
   const base = localBrowseBase();
-  const sep = base.includes("\\") ? "\\" : "/";
-  const paths = sourceKeys.map((rel) => base + sep + rel.split("/").join(sep));
+  const paths = sourceKeys.map((rel) => joinLocalPath(base, rel));
   await sendPathsIntoRemote(paths, sourceKeys);
 }
 
@@ -8195,13 +8192,14 @@ function bootstrapRemoteBrowseMode() {
   const dev = store.selectedDevice;
   if (!dev || dev.is_self) return;
   if ((dev.peer_caps & CAPS.BROWSE_VOLUMES) === 0) return;
-  // 已经有明确选择就不要覆盖。
-  // 这个函数在**每次切入穿梭页**时都会跑，早先无条件写 `*` —— 于是用户
-  // 刚在右栏选中 D 盘，切到"传输记录"再切回来，地址栏就被弹回第一块盘，
-  // 正在看的东西整个换掉。`loadRemoteFiles` 里的自愈分支负责兜住
-  // "还没协商过"的初始态，这里只负责"已经有选择就别动"。
-  if (remoteVolume.value && remoteVolumeMode.value) return;
+  // 该设备已初始化过浏览模式（含用户显式切到「收件箱」）时不再覆盖。
+  if (remoteBrowseInitializedForDevice.value === dev.device_id) return;
+  if (remoteVolume.value && remoteVolumeMode.value) {
+    remoteBrowseInitializedForDevice.value = dev.device_id;
+    return;
+  }
   remoteVolume.value = VOLUME_ANY;
+  remoteBrowseInitializedForDevice.value = dev.device_id;
 }
 
 const expandedDeviceIds = ref<Set<string>>(new Set());

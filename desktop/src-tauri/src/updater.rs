@@ -247,6 +247,8 @@ struct ReleaseInfo {
     sha256: Option<String>,
     /// 同 Release 上 SHA256SUMS 附件地址；digest 缺失时再拉。
     sums_url: Option<String>,
+    /// 仅页面兜底推测出的 SHA256SUMS 允许 404 兼容旧 Release；API 明确列出的附件绝不降级放行。
+    sums_optional: bool,
 }
 
 /// 已下载、等待安装的更新。
@@ -255,6 +257,7 @@ struct PendingUpdate {
     version: String,
     tag_name: String,
     local_path: PathBuf,
+    expected_sha256: Option<String>,
 }
 
 /// GitHub / Gitee 统一的 release 响应形状 (两者字段名一致)。
@@ -544,29 +547,74 @@ impl UpdateService {
                     // 教训）：写成 `self.pending.lock().await.clone().filter(..)`
                     // 时 guard 活到整条语句结束，任何后续 await 都会持锁。
                     let snapshot = self.pending.lock().await.clone();
+                    let want_setup = release.asset_name.to_ascii_lowercase().contains("setup");
                     snapshot.filter(|p| {
+                        let name_matches_kind = p
+                            .local_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|n| n.to_ascii_lowercase().contains("setup") == want_setup)
+                            .unwrap_or(false);
                         p.version == release.version
-                            // 与 `download()` 同一条体积底线: 半截文件不是安装包
+                            && name_matches_kind
                             && p.local_path
                                 .metadata()
-                                .map(|m| m.len() > 1024 * 1024)
+                                .map(|m| {
+                                    m.len() > 1024 * 1024
+                                        && (release.asset_size == 0 || m.len() == release.asset_size)
+                                })
                                 .unwrap_or(false)
                     })
                 };
                 if let Some(p) = reusable {
-                    tracing::info!("复用已下载就绪的更新包: {}", p.local_path.display());
-                    self.cleanup_old_updates(&p.local_path).await;
-                    return self
-                        .publish_from(|cur| UpdateStatus {
-                            phase: UpdatePhase::Ready,
-                            message: format!("新版本 {} 已下载就绪", release.tag_name),
-                            latest_version: release.version.clone(),
-                            tag_name: release.tag_name.clone(),
-                            pending_path: p.local_path.to_string_lossy().to_string(),
-                            busy: false,
-                            ..cur.clone()
-                        })
-                        .await;
+                    match self.resolve_expected_sha256(&release).await {
+                        Ok(expected_sha) => {
+                            let verify_path = p.local_path.clone();
+                            let verify_sha = expected_sha.clone();
+                            let verify_res = tokio::task::spawn_blocking(move || {
+                                crate::update_verify::verify_update_package(
+                                    &verify_path,
+                                    verify_sha.as_deref(),
+                                )
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("校验任务异常: {e}")));
+                            match verify_res {
+                                Ok(()) => {
+                                    tracing::info!(
+                                        "复用已下载并校验通过的更新包: {}",
+                                        p.local_path.display()
+                                    );
+                                    if expected_sha.is_some() {
+                                        let mut guard = self.pending.lock().await;
+                                        if let Some(cur) = guard.as_mut() {
+                                            cur.expected_sha256 = expected_sha;
+                                        }
+                                    }
+                                    self.cleanup_old_updates(&p.local_path).await;
+                                    return self
+                                        .publish_from(|cur| UpdateStatus {
+                                            phase: UpdatePhase::Ready,
+                                            message: format!("新版本 {} 已下载就绪", release.tag_name),
+                                            latest_version: release.version.clone(),
+                                            tag_name: release.tag_name.clone(),
+                                            pending_path: p.local_path.to_string_lossy().to_string(),
+                                            busy: false,
+                                            ..cur.clone()
+                                        })
+                                        .await;
+                                }
+                                Err(e) => {
+                                    tracing::warn!("已有待装包未通过校验，丢弃并重下: {e}");
+                                    let _ = tokio::fs::remove_file(&p.local_path).await;
+                                    *self.pending.lock().await = None;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!("复核已有待装包摘要失败，转入下载回退流程: {e}");
+                        }
+                    }
                 }
 
                 let tag = release.tag_name.clone();
@@ -597,6 +645,7 @@ impl UpdateService {
                             version: used.version.clone(),
                             tag_name: used.tag_name.clone(),
                             local_path: path.clone(),
+                            expected_sha256: used.sha256.clone(),
                         });
                         drop(p);
                         self.cleanup_old_updates(&path).await;
@@ -767,12 +816,22 @@ impl UpdateService {
             .digest
             .as_deref()
             .and_then(crate::update_verify::digest_field_to_sha256);
-        let sums_url = dto
+        let sums_url = match dto
             .assets
             .iter()
             .find(|a| crate::update_verify::is_sha256sums_name(&a.name))
-            .map(|a| a.browser_download_url.clone())
-            .filter(|u| is_trusted_download_url(u));
+        {
+            Some(sums) => {
+                if !is_trusted_download_url(&sums.browser_download_url) {
+                    return Err(format!(
+                        "SHA256SUMS 下载地址不受信任，已拒绝: {}",
+                        sums.browser_download_url
+                    ));
+                }
+                Some(sums.browser_download_url.clone())
+            }
+            None => None,
+        };
 
         Ok(Some(ReleaseInfo {
             version,
@@ -782,6 +841,7 @@ impl UpdateService {
             asset_name: asset.name.clone(),
             sha256,
             sums_url,
+            sums_optional: false,
         }))
     }
 
@@ -858,35 +918,50 @@ impl UpdateService {
         let (tag, _version) = parse_tag_from_url(&final_url)
             .ok_or_else(|| format!("无法从 {final_url} 解析版本号"))?;
 
+        let target_asset = if is_installed_copy() { SETUP_ASSET_NAME } else { ASSET_NAME };
         let dto = ReleaseDto {
             tag_name: tag.clone(),
-            assets: vec![AssetDto {
-                name: ASSET_NAME.to_string(),
-                browser_download_url: format!(
-                    "https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/{tag}/{ASSET_NAME}"
-                ),
-                size: 0,
-                digest: None,
-            }],
+            assets: vec![
+                AssetDto {
+                    name: target_asset.to_string(),
+                    browser_download_url: format!(
+                        "https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/{tag}/{target_asset}"
+                    ),
+                    size: 0,
+                    digest: None,
+                },
+                AssetDto {
+                    name: "SHA256SUMS".to_string(),
+                    browser_download_url: format!(
+                        "https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/{tag}/SHA256SUMS"
+                    ),
+                    size: 0,
+                    digest: None,
+                },
+            ],
         };
-        self.finish(&dto, "GitHub 页面")
+        let mut info = self.finish(&dto, "GitHub 页面")?;
+        if let Some(ref mut r) = info {
+            r.sums_optional = true;
+        }
+        Ok(info)
     }
 
-    /// 流式下载到 `.part`, 完整落盘后再改名 —— 半截文件绝不能被当成可用更新。
-    async fn download(&self, release: &ReleaseInfo) -> Result<PathBuf, String> {
+    /// 流式下载到 `.part`, 完整校验通过后再改名 —— 未校验的半截或篡改文件绝不落成正式 `.exe`。
+    async fn download(&self, release: &ReleaseInfo) -> Result<(PathBuf, Option<String>), String> {
         if !is_trusted_download_url(&release.download_url) {
             return Err(format!("下载地址不受信任: {}", release.download_url));
         }
         std::fs::create_dir_all(&self.updates_dir)
             .map_err(|e| format!("创建更新目录失败: {e}"))?;
 
-        let is_setup = is_installed_copy()
+        let is_setup = release.asset_name.to_ascii_lowercase().contains("setup")
             || release.download_url.to_ascii_lowercase().contains("setup");
         let pkg_prefix = if is_setup { "Feisuo-Setup-x64-" } else { "Feisuo-win-x64-" };
         let dest = self.updates_dir.join(format!("{pkg_prefix}{}.exe", release.version));
         let part = dest.with_extension("exe.part");
 
-        let expected_sha = self.resolve_expected_sha256(release).await;
+        let expected_sha = self.resolve_expected_sha256(release).await?;
 
         if dest.exists() {
             if let Ok(m) = std::fs::metadata(&dest) {
@@ -894,13 +969,20 @@ impl UpdateService {
                 if local_len > 1024 * 1024
                     && (release.asset_size == 0 || local_len == release.asset_size)
                 {
-                    match crate::update_verify::verify_update_package(
-                        &dest,
-                        expected_sha.as_deref(),
-                    ) {
+                    let verify_path = dest.clone();
+                    let verify_sha = expected_sha.clone();
+                    let verify_res = tokio::task::spawn_blocking(move || {
+                        crate::update_verify::verify_update_package(
+                            &verify_path,
+                            verify_sha.as_deref(),
+                        )
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("校验任务异常: {e}")));
+                    match verify_res {
                         Ok(()) => {
                             tracing::info!("复用已下载就绪的更新包: {}", dest.display());
-                            return Ok(dest);
+                            return Ok((dest, expected_sha));
                         }
                         Err(e) => {
                             // 同长度但内容不符（或 HTML 错误页）不能进安装态
@@ -1007,50 +1089,88 @@ impl UpdateService {
             return Err(format!("下载不完整 ({received}/{expected} 字节)"));
         }
 
-        // Windows 的 rename 不会覆盖已存在文件, 必须先删掉旧的半成品。
-        // 走到这里说明 dest 存在但体积不符(见上面的复用判断), 删掉是安全的。
+        // 先在 .part 上完成完整校验（放进阻塞线程池避免卡住 Tokio），通过后再原子改名成正式 .exe。
+        let verify_part = part.clone();
+        let verify_sha = expected_sha.clone();
+        let verify_res = tokio::task::spawn_blocking(move || {
+            crate::update_verify::verify_update_package(&verify_part, verify_sha.as_deref())
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("校验任务异常: {e}")));
+        if let Err(e) = verify_res {
+            let _ = tokio::fs::remove_file(&part).await;
+            return Err(e);
+        }
+
+        // Windows 的 rename 不会覆盖已存在文件, 必须先删掉旧文件。
         let _ = tokio::fs::remove_file(&dest).await;
         tokio::fs::rename(&part, &dest)
             .await
             .map_err(|e| format!("重命名更新包失败: {e}"))?;
 
-        tracing::info!("更新已下载: {}", dest.display());
-        if let Err(e) = crate::update_verify::verify_update_package(&dest, expected_sha.as_deref()) {
-            let _ = tokio::fs::remove_file(&dest).await;
-            return Err(e);
-        }
-        Ok(dest)
+        tracing::info!("更新已下载并校验通过: {}", dest.display());
+        Ok((dest, expected_sha))
     }
 
-    /// 解析本包期望的 SHA-256：优先用 Release 已带的 digest，否则拉 SHA256SUMS。
-    /// 旧 Release 没有清单时返回 None，下载路径仍靠长度检查 + MZ 头。
-    async fn resolve_expected_sha256(&self, release: &ReleaseInfo) -> Option<String> {
-        if let Some(h) = release.sha256.as_ref().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
-            return Some(h);
+    /// 解析本包期望的 SHA-256：优先用 Release 已带的 digest，否则限时拉取 SHA256SUMS。
+    /// 旧 Release 无 digest 也无 SHA256SUMS 时返回 Ok(None)；
+    /// 一旦 Release 明确声明了 SHA256SUMS 附件，任何拉取/超时/缺条目均返回 Err（Fail-Closed）。
+    async fn resolve_expected_sha256(&self, release: &ReleaseInfo) -> Result<Option<String>, String> {
+        if let Some(h) = release
+            .sha256
+            .as_ref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(Some(h));
         }
         let Some(url) = release.sums_url.as_ref() else {
-            return None;
+            return Ok(None);
         };
         if !is_trusted_download_url(url) {
-            return None;
+            return Err(format!("SHA256SUMS 下载地址不受信任: {url}"));
         }
-        let resp = tokio::time::timeout(
-            API_TIMEOUT,
-            self.client.get(url).send(),
-        )
+
+        const MAX_SUMS_BYTES: usize = 64 * 1024;
+        let fetch_result = tokio::time::timeout(API_TIMEOUT, async {
+            let mut resp = self
+                .client
+                .get(url)
+                .send()
+                .await
+                .map_err(|e| format!("拉取 SHA256SUMS 失败: {e}"))?;
+            let status = resp.status();
+            if status.as_u16() == 404 && release.sums_optional {
+                return Ok(None);
+            }
+            if !status.is_success() {
+                return Err(format!("拉取 SHA256SUMS 失败: HTTP {}", status.as_u16()));
+            }
+            let mut buf = Vec::new();
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| format!("读取 SHA256SUMS 失败: {e}"))?
+            {
+                if buf.len().saturating_add(chunk.len()) > MAX_SUMS_BYTES {
+                    return Err("SHA256SUMS 体积超出安全上限".to_string());
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            let text = String::from_utf8(buf).map_err(|_| "SHA256SUMS 编码无效".to_string())?;
+            Ok(Some(text))
+        })
         .await
-        .ok()?
-        .ok()?;
-        if !resp.status().is_success() {
-            tracing::warn!("拉取 SHA256SUMS 失败: HTTP {}", resp.status().as_u16());
-            return None;
-        }
-        let text = resp.text().await.ok()?;
-        let hash = crate::update_verify::parse_sha256sums(&text, &release.asset_name);
-        if hash.is_none() {
-            tracing::warn!("SHA256SUMS 中没有 {}", release.asset_name);
-        }
-        hash
+        .map_err(|_| format!("拉取 SHA256SUMS 超时（{} 秒）", API_TIMEOUT.as_secs()))??;
+
+        let Some(text) = fetch_result else {
+            return Ok(None);
+        };
+
+        let hash = crate::update_verify::parse_sha256sums(&text, &release.asset_name).ok_or_else(
+            || format!("SHA256SUMS 中缺少 {} 的校验条目，已拒绝降级放行", release.asset_name),
+        )?;
+        Ok(Some(hash))
     }
 
     /// 下载刚发现的更新包；**Gitee 附件失效时改走 GitHub**。
@@ -1078,7 +1198,13 @@ impl UpdateService {
         release: &ReleaseInfo,
     ) -> Result<(PathBuf, ReleaseInfo), String> {
         let first = match self.download(release).await {
-            Ok(path) => return Ok((path, release.clone())),
+            Ok((path, resolved_sha)) => {
+                let mut used = release.clone();
+                if used.sha256.is_none() {
+                    used.sha256 = resolved_sha;
+                }
+                return Ok((path, used));
+            }
             Err(e) => e,
         };
         if !is_gitee_host(&release.download_url) {
@@ -1098,8 +1224,11 @@ impl UpdateService {
         .await;
 
         match self.try_github_api().await {
-            Ok(Some(alt)) => match self.download(&alt).await {
-                Ok(path) => {
+            Ok(Some(mut alt)) => match self.download(&alt).await {
+                Ok((path, resolved_sha)) => {
+                    if alt.sha256.is_none() {
+                        alt.sha256 = resolved_sha;
+                    }
                     tracing::info!("已从 GitHub 取得 {} 的更新包: {}", alt.tag_name, path.display());
                     Ok((path, alt))
                 }
@@ -1141,6 +1270,20 @@ impl UpdateService {
             return Err("更新包已丢失，请重新检查更新".into());
         }
 
+        // 执行安装前强制再次校验，消除落盘后至执行前的 TOCTOU 窗口及启动恢复坏包风险。
+        let verify_path = pending.local_path.clone();
+        let verify_sha = pending.expected_sha256.clone();
+        let verify_res = tokio::task::spawn_blocking(move || {
+            crate::update_verify::verify_update_package(&verify_path, verify_sha.as_deref())
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("校验任务异常: {e}")));
+        if let Err(e) = verify_res {
+            let _ = tokio::fs::remove_file(&pending.local_path).await;
+            *self.pending.lock().await = None;
+            return Err(format!("更新包校验失败，已清除异常文件：{e}"));
+        }
+
         let current_exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序: {e}"))?;
         if !is_newer(&pending.version, &current_version()) {
             return Err(format!("当前 v{} 已是最新，无需更新", current_version()));
@@ -1153,8 +1296,12 @@ impl UpdateService {
             .map(|n| n.to_ascii_lowercase().contains("setup"))
             .unwrap_or(false);
 
-        // 安装包静默安装分支：如果更新包是 Setup 安装程序或当前处于安装目录
-        if is_setup_pkg || is_installed_copy() {
+        if is_installed_copy() && !is_setup_pkg {
+            return Err("当前为安装版，但待装包不是 Setup 安装程序，请重新检查更新".into());
+        }
+
+        // 安装包静默安装分支：仅当实际待装包为 Setup 安装程序时才带 /SILENT 提权运行
+        if is_setup_pkg {
             tracing::info!("以静默方式启动安装程序进行升级: {}", pending.local_path.display());
             let silent_args = [
                 std::ffi::OsString::from("/SILENT"),
@@ -1305,9 +1452,14 @@ impl UpdateService {
                 let _ = std::fs::remove_file(&path);
                 continue;
             }
-            // 1MB 以下不可能是真实安装包或绿色版 exe, 多半是网络截断或错误页
+            let is_setup_file = name.to_ascii_lowercase().contains("setup");
+            if is_setup_file != is_installed_copy() {
+                continue;
+            }
+            // 1MB 以下或缺少 MZ 头不可能是真实安装包或绿色版 exe
             match std::fs::metadata(&path) {
-                Ok(m) if m.len() > 1024 * 1024 => {}
+                Ok(m) if m.len() > 1024 * 1024
+                    && crate::update_verify::looks_like_windows_package(&path) => {}
                 _ => continue,
             }
             if best
@@ -1319,6 +1471,7 @@ impl UpdateService {
                     version: rest.to_string(),
                     tag_name: format!("v{rest}"),
                     local_path: path,
+                    expected_sha256: None,
                 });
             }
         }
@@ -2062,6 +2215,7 @@ mod tests {
             asset_name: ASSET_NAME.to_string(),
             sha256: None,
             sums_url: None,
+            sums_optional: false,
         };
 
         // 1) 探测到更新 ⇒ 必须用它。镜像在骗人, 用户必须能更新。

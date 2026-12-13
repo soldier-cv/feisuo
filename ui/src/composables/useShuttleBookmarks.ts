@@ -29,7 +29,25 @@ function makeLabel(volume: string, relPath: string): string {
   if (!volume) {
     return norm ? `收件箱 / ${norm.split("/").join(" / ")}` : "收件箱";
   }
-  return norm ? `${volume}\\${norm.replace(/\//g, "\\")}` : `${volume}\\`;
+  if (/^[A-Za-z]:$/.test(volume)) {
+    return norm ? `${volume}\\${norm.replace(/\//g, "\\")}` : `${volume}\\`;
+  }
+  const cleanVol = volume === "/" ? "" : volume.replace(/\/+$/, "");
+  if (volume === "/") {
+    return norm ? `/${norm}` : "/";
+  }
+  return norm ? `${cleanVol}/${norm}` : cleanVol;
+}
+
+function normalizeScope(raw: unknown): ScopeBookmarks {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return emptyScope();
+  }
+  const obj = raw as Partial<ScopeBookmarks>;
+  return {
+    favorites: Array.isArray(obj.favorites) ? obj.favorites : [],
+    recent: Array.isArray(obj.recent) ? obj.recent : [],
+  };
 }
 
 function loadInitial(): StoredBookmarks {
@@ -37,12 +55,15 @@ function loadInitial(): StoredBookmarks {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return { local: emptyScope(), devices: {} };
     const parsed = JSON.parse(raw) as Partial<StoredBookmarks>;
+    const devices: Record<string, ScopeBookmarks> = {};
+    if (parsed.devices && typeof parsed.devices === "object" && !Array.isArray(parsed.devices)) {
+      for (const [id, scope] of Object.entries(parsed.devices)) {
+        devices[id] = normalizeScope(scope);
+      }
+    }
     return {
-      local: {
-        favorites: Array.isArray(parsed.local?.favorites) ? parsed.local.favorites : [],
-        recent: Array.isArray(parsed.local?.recent) ? parsed.local.recent : [],
-      },
-      devices: parsed.devices && typeof parsed.devices === "object" ? parsed.devices : {},
+      local: normalizeScope(parsed.local),
+      devices,
     };
   } catch {
     return { local: emptyScope(), devices: {} };

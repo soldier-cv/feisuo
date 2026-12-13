@@ -7,7 +7,7 @@
       'is-selected': selected,
       'is-drop-armed': dropArmed,
     }"
-    draggable="true"
+    :draggable="!disableCheckbox"
     role="option"
     tabindex="0"
     :aria-selected="selected"
@@ -15,8 +15,8 @@
     @dragend="$emit('drag-end')"
     @click="$emit('select', $event)"
     @dblclick="item.is_dir ? $emit('open-dir') : (canPreview && $emit('preview'))"
-    @keydown.enter.prevent="item.is_dir ? $emit('open-dir') : $emit('select')"
-    @keydown.space.prevent="$emit('select')"
+    @keydown.self.enter.prevent="item.is_dir ? $emit('open-dir') : $emit('select')"
+    @keydown.self.space.prevent="$emit('select')"
   >
     <button
       type="button"
@@ -100,6 +100,7 @@ const tooltip = computed(() => formatFileTooltip(props.item));
   border-radius: var(--radius-md);
   font-size: var(--fs-body);
   cursor: pointer;
+  user-select: none;
   transition: background 0.15s;
 }
 .shuttle-file-line:hover { background: var(--bg-hover-soft); }

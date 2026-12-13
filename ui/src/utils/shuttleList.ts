@@ -66,7 +66,8 @@ export function summarizeSelection<T extends ShuttleFileLike>(
   selectedKeys: Set<string>,
   loadedItems: T[],
   keyOf: (item: T) => string,
-  dirStatsCache?: Map<string, DirStatCacheEntry>
+  dirStatsCache?: Map<string, DirStatCacheEntry>,
+  dirStatsPrefix?: string
 ): SelectionSummary {
   const byKey = new Map<string, T>();
   for (const item of loadedItems) {
@@ -86,7 +87,8 @@ export function summarizeSelection<T extends ShuttleFileLike>(
     }
     if (item.is_dir) {
       dirCount += 1;
-      const cached = dirStatsCache?.get(key);
+      const cacheKey = dirStatsPrefix ? `${dirStatsPrefix}::${key}` : key;
+      const cached = dirStatsCache?.get(cacheKey);
       if (cached) {
         knownBytes += cached.totalBytes;
         knownDirFiles += cached.fileCount;

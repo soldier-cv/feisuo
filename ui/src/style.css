@@ -309,6 +309,72 @@ select optgroup,
   outline-offset: -2px;
 }
 
+/* 公共按钮与加载动画（供 App.vue 与已拆分弹窗/面板子组件共用） */
+.btn-fluent-primary {
+  background: var(--accent);
+  color: var(--accent-contrast);
+  font-weight: 600;
+  border: 0;
+  border-radius: var(--radius-pill);
+  padding: 9px 20px;
+  font-size: var(--fs-body);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: filter 0.15s, background 0.15s;
+}
+.btn-fluent-primary:hover { filter: brightness(1.08); }
+.btn-fluent-primary:disabled {
+  cursor: not-allowed;
+  opacity: 1;
+  background: var(--bg-card);
+  color: var(--text-tertiary);
+  filter: none;
+}
+
+.btn-fluent-secondary {
+  background: var(--bg-card);
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  padding: 9px 20px;
+  font-size: var(--fs-body);
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+.btn-fluent-secondary:hover { background: var(--bg-card-hover); border-color: var(--border-strong); }
+.btn-fluent-secondary.btn-tonal {
+  background: var(--accent-soft);
+  color: var(--accent-on-soft);
+  border-color: var(--accent-border);
+}
+.btn-fluent-secondary.btn-tonal:hover {
+  background: var(--accent);
+  color: var(--accent-contrast);
+  border-color: var(--accent);
+}
+.btn-fluent-secondary.is-active-toggle {
+  background: var(--bg-active);
+  color: var(--accent-on-soft);
+  border-color: var(--accent-border);
+}
+.btn-fluent-secondary:disabled {
+  cursor: not-allowed;
+  opacity: 1;
+  color: var(--text-tertiary);
+  background: var(--bg-inset);
+}
+
+.spinning { animation: spin 1s linear infinite; }
+@keyframes spin { from { transform: rotate(0); } to { transform: rotate(360deg); } }
+
 /* ============================================================
  * 全局按下反馈（克制变暗，避免相邻按钮缩放造成误判）
  * ============================================================ */

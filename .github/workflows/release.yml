@@ -412,8 +412,8 @@ jobs:
             $hash = (Get-FileHash -Algorithm SHA256 -Path $p).Hash.ToLowerInvariant()
             $sums += "$hash  $f"
           }
-          $sumsPath = 'publish/SHA256SUMS'
-          Set-Content -Path $sumsPath -Value ($sums -join [Environment]::NewLine) -Encoding ascii
+          $sumsPath = Join-Path (Get-Location) 'publish/SHA256SUMS'
+          [System.IO.File]::WriteAllText($sumsPath, ($sums -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
           Write-Host "SHA256SUMS:"; Get-Content $sumsPath
 
       - name: Upload build artifacts
@@ -454,12 +454,12 @@ jobs:
               $inUnreleased = $false
               $unreleasedBuf = @()
               foreach ($l in $lines) {
-                if ($l.Trim().StartsWith('## [未发布]') -or $l.Trim().StartsWith('## [Unreleased]')) {
+                if ($l.Trim() -match '^##\s+\[?(?:未发布|Unreleased)\]?(?:\s|$)') {
                   $inUnreleased = $true
                   continue
                 }
                 if ($inUnreleased) {
-                  if ($l.Trim() -match '^##\s+\[') { break }
+                  if ($l.Trim() -match '^##\s+') { break }
                   $unreleasedBuf += $l
                 }
               }

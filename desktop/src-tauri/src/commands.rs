@@ -1801,7 +1801,13 @@ fn encode_base64(bytes: &[u8]) -> String {
 }
 
 #[tauri::command]
-pub fn read_local_file_preview(path: String) -> Result<LocalFilePreview, String> {
+pub async fn read_local_file_preview(path: String) -> Result<LocalFilePreview, String> {
+    tauri::async_runtime::spawn_blocking(move || read_local_file_preview_sync(path))
+        .await
+        .map_err(|e| format!("预览任务异常：{}", e))?
+}
+
+fn read_local_file_preview_sync(path: String) -> Result<LocalFilePreview, String> {
     use std::io::Read;
 
     const MAX_TEXT_BYTES: u64 = 128 * 1024;
@@ -1865,12 +1871,27 @@ pub fn read_local_file_preview(path: String) -> Result<LocalFilePreview, String>
                 reason: Some("图片超过 5 MB 预览上限，请点「定位文件」使用系统查看器打开".into()),
             });
         }
-        let bytes = std::fs::read(&p).map_err(|e| format!("读取图片失败：{}", e))?;
+        let f = std::fs::File::open(&p).map_err(|e| format!("打开图片失败：{}", e))?;
+        let mut bytes = Vec::new();
+        f.take(MAX_IMAGE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("读取图片失败：{}", e))?;
+        if bytes.len() as u64 > MAX_IMAGE_BYTES {
+            return Ok(LocalFilePreview {
+                kind: "too_large".into(),
+                file_name,
+                size: bytes.len() as u64,
+                truncated: false,
+                text_content: None,
+                image_data_url: None,
+                reason: Some("图片超过 5 MB 预览上限，请点「定位文件」使用系统查看器打开".into()),
+            });
+        }
         let data_url = format!("data:{};base64,{}", mime, encode_base64(&bytes));
         return Ok(LocalFilePreview {
             kind: "image".into(),
             file_name,
-            size,
+            size: bytes.len() as u64,
             truncated: false,
             text_content: None,
             image_data_url: Some(data_url),
@@ -1894,7 +1915,6 @@ pub fn read_local_file_preview(path: String) -> Result<LocalFilePreview, String>
             | "ini"
             | "conf"
             | "cfg"
-            | "env"
             | "rs"
             | "ts"
             | "tsx"
@@ -1935,9 +1955,26 @@ pub fn read_local_file_preview(path: String) -> Result<LocalFilePreview, String>
 
     let f = std::fs::File::open(&p).map_err(|e| format!("打开文件失败：{}", e))?;
     let mut buf = Vec::new();
-    f.take(MAX_TEXT_BYTES)
+    f.take(MAX_TEXT_BYTES + 1)
         .read_to_end(&mut buf)
         .map_err(|e| format!("读取文件内容失败：{}", e))?;
+
+    let truncated = buf.len() as u64 > MAX_TEXT_BYTES;
+    if truncated {
+        buf.truncate(MAX_TEXT_BYTES as usize);
+        // 截断点可能落在多字节 UTF-8 字符中间，向前丢弃末尾不完整续字节序列避免出现乱码
+        let mut trim_end = buf.len();
+        let lower = trim_end.saturating_sub(3);
+        while trim_end > lower && (buf[trim_end - 1] & 0xC0) == 0x80 {
+            trim_end -= 1;
+        }
+        if trim_end > 0 && std::str::from_utf8(&buf[trim_end - 1..]).is_err() {
+            if (buf[trim_end - 1] & 0x80) != 0 {
+                trim_end -= 1;
+            }
+        }
+        buf.truncate(trim_end);
+    }
 
     let probe_len = buf.len().min(4096);
     if buf[..probe_len].contains(&0) {
@@ -1957,7 +1994,7 @@ pub fn read_local_file_preview(path: String) -> Result<LocalFilePreview, String>
         kind: "text".into(),
         file_name,
         size,
-        truncated: size > MAX_TEXT_BYTES,
+        truncated,
         text_content: Some(text),
         image_data_url: None,
         reason: None,

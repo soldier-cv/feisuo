@@ -3723,13 +3723,11 @@ impl TransferServer {
         };
         resp.volume_mode = volume_mode;
         resp.volume = if volume_mode { browse_volume.clone() } else { String::new() };
-        // 真实卷模式才回卷列表 —— 1.x 对端收到这个字段只会忽略（serde default），
-        // 而老版本客户端的 UI 不会因为多出来的字段崩（它按 index 访问数组）。
-        if volume_mode {
-            let mut vols = crate::storage::volumes::list_volumes();
-            crate::storage::volumes::filter_volumes_by_scope(&mut vols, &scope);
-            resp.volumes = vols;
-        }
+        // 始终按访问范围下发当前可访问的卷列表（1.x 对端通过 serde default 自动忽略），
+        // 避免客户端显式切换到「收件箱」后卷下拉被清空而无法切回磁盘。
+        let mut vols = crate::storage::volumes::list_volumes();
+        crate::storage::volumes::filter_volumes_by_scope(&mut vols, &scope);
+        resp.volumes = vols;
         // 常用位置与卷列表**分开判断**：卷受限时（ReceiveOnly）仍然要
         // 能列出常用位置 —— 收件目录本身就是被允许浏览的那一处，
         // 而它常常就落在 `Users\\<u>\\Downloads` 之类路径下。
