@@ -21,6 +21,7 @@ mod wiring_guard;
 mod tray;
 #[cfg(test)]
 mod tray_guard;
+mod update_verify;
 mod updater;
 
 use std::sync::Arc;

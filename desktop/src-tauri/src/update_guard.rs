@@ -217,6 +217,10 @@ fn current_version_must_come_from_cargo_pkg() {
         yml.contains("Feisuo-win-x64.exe") && yml.contains("Feisuo-Setup-x64.exe"),
         "release.yml 必须同时上传 Feisuo-Setup-x64.exe (安装版) 与 Feisuo-win-x64.exe (绿色版)"
     );
+    assert!(
+        yml.contains("SHA256SUMS"),
+        "release.yml 必须上传 SHA256SUMS，供新客户端做真实性校验；旧客户端会忽略该附件"
+    );
 }
 
 /// 镜像落后时必须能自愈, 不得停在旧版本。

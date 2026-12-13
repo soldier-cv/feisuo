@@ -241,6 +241,12 @@ struct ReleaseInfo {
     tag_name: String,
     download_url: String,
     asset_size: u64,
+    /// 附件文件名（用于对照 SHA256SUMS）。
+    asset_name: String,
+    /// 已知摘要（来自 GitHub digest 或已解析的 SHA256SUMS）。
+    sha256: Option<String>,
+    /// 同 Release 上 SHA256SUMS 附件地址；digest 缺失时再拉。
+    sums_url: Option<String>,
 }
 
 /// 已下载、等待安装的更新。
@@ -268,6 +274,9 @@ struct AssetDto {
     browser_download_url: String,
     #[serde(default)]
     size: u64,
+    /// GitHub Release 可能带 `sha256:<hex>`；Gitee 通常没有。
+    #[serde(default)]
+    digest: Option<String>,
 }
 
 /// 全局单例更新服务。
@@ -754,11 +763,25 @@ impl UpdateService {
             return Err(format!("新版本下载地址不受信任，已拒绝下载: {}", asset.browser_download_url));
         }
 
+        let sha256 = asset
+            .digest
+            .as_deref()
+            .and_then(crate::update_verify::digest_field_to_sha256);
+        let sums_url = dto
+            .assets
+            .iter()
+            .find(|a| crate::update_verify::is_sha256sums_name(&a.name))
+            .map(|a| a.browser_download_url.clone())
+            .filter(|u| is_trusted_download_url(u));
+
         Ok(Some(ReleaseInfo {
             version,
             tag_name: tag.to_string(),
             download_url: asset.browser_download_url.clone(),
             asset_size: asset.size,
+            asset_name: asset.name.clone(),
+            sha256,
+            sums_url,
         }))
     }
 
@@ -843,6 +866,7 @@ impl UpdateService {
                     "https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/{tag}/{ASSET_NAME}"
                 ),
                 size: 0,
+                digest: None,
             }],
         };
         self.finish(&dto, "GitHub 页面")
@@ -862,14 +886,28 @@ impl UpdateService {
         let dest = self.updates_dir.join(format!("{pkg_prefix}{}.exe", release.version));
         let part = dest.with_extension("exe.part");
 
+        let expected_sha = self.resolve_expected_sha256(release).await;
+
         if dest.exists() {
             if let Ok(m) = std::fs::metadata(&dest) {
                 let local_len = m.len();
                 if local_len > 1024 * 1024
                     && (release.asset_size == 0 || local_len == release.asset_size)
                 {
-                    tracing::info!("复用已下载就绪的更新包: {}", dest.display());
-                    return Ok(dest);
+                    match crate::update_verify::verify_update_package(
+                        &dest,
+                        expected_sha.as_deref(),
+                    ) {
+                        Ok(()) => {
+                            tracing::info!("复用已下载就绪的更新包: {}", dest.display());
+                            return Ok(dest);
+                        }
+                        Err(e) => {
+                            // 同长度但内容不符（或 HTML 错误页）不能进安装态
+                            tracing::warn!("本地缓存未通过校验，丢弃后重下: {e}");
+                            let _ = std::fs::remove_file(&dest);
+                        }
+                    }
                 }
             }
         }
@@ -977,7 +1015,42 @@ impl UpdateService {
             .map_err(|e| format!("重命名更新包失败: {e}"))?;
 
         tracing::info!("更新已下载: {}", dest.display());
+        if let Err(e) = crate::update_verify::verify_update_package(&dest, expected_sha.as_deref()) {
+            let _ = tokio::fs::remove_file(&dest).await;
+            return Err(e);
+        }
         Ok(dest)
+    }
+
+    /// 解析本包期望的 SHA-256：优先用 Release 已带的 digest，否则拉 SHA256SUMS。
+    /// 旧 Release 没有清单时返回 None，下载路径仍靠长度检查 + MZ 头。
+    async fn resolve_expected_sha256(&self, release: &ReleaseInfo) -> Option<String> {
+        if let Some(h) = release.sha256.as_ref().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+            return Some(h);
+        }
+        let Some(url) = release.sums_url.as_ref() else {
+            return None;
+        };
+        if !is_trusted_download_url(url) {
+            return None;
+        }
+        let resp = tokio::time::timeout(
+            API_TIMEOUT,
+            self.client.get(url).send(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if !resp.status().is_success() {
+            tracing::warn!("拉取 SHA256SUMS 失败: HTTP {}", resp.status().as_u16());
+            return None;
+        }
+        let text = resp.text().await.ok()?;
+        let hash = crate::update_verify::parse_sha256sums(&text, &release.asset_name);
+        if hash.is_none() {
+            tracing::warn!("SHA256SUMS 中没有 {}", release.asset_name);
+        }
+        hash
     }
 
     /// 下载刚发现的更新包；**Gitee 附件失效时改走 GitHub**。
@@ -1986,6 +2059,9 @@ mod tests {
                 "https://github.com/soldier-cv/feisuo/releases/download/v{v}/{ASSET_NAME}"
             ),
             asset_size: 1,
+            asset_name: ASSET_NAME.to_string(),
+            sha256: None,
+            sums_url: None,
         };
 
         // 1) 探测到更新 ⇒ 必须用它。镜像在骗人, 用户必须能更新。
@@ -2069,14 +2145,14 @@ mod tests {
     #[test]
     fn asset_pick_prefers_exact_name() {
         let assets = vec![
-            AssetDto { name: "source-code.zip".into(), browser_download_url: "https://gitee.com/a.zip".into(), size: 1 },
-            AssetDto { name: "Feisuo-Setup-x64.exe".into(), browser_download_url: "https://gitee.com/s.exe".into(), size: 3 },
-            AssetDto { name: "Feisuo-win-x64.exe".into(), browser_download_url: "https://gitee.com/b.exe".into(), size: 2 },
+            AssetDto { name: "source-code.zip".into(), browser_download_url: "https://gitee.com/a.zip".into(), size: 1, digest: None },
+            AssetDto { name: "Feisuo-Setup-x64.exe".into(), browser_download_url: "https://gitee.com/s.exe".into(), size: 3, digest: None },
+            AssetDto { name: "Feisuo-win-x64.exe".into(), browser_download_url: "https://gitee.com/b.exe".into(), size: 2, digest: None },
         ];
         // 本地测试环境无 Feisuo.installed 标记，默认作为绿色版优先匹配 Feisuo-win-x64.exe
         assert_eq!(pick_asset(&assets).unwrap().name, "Feisuo-win-x64.exe");
         // 一个 exe 都没有时必须返回 None, 而不是随便挑一个 zip
-        let only_zip = vec![AssetDto { name: "source-code.zip".into(), browser_download_url: "https://gitee.com/a.zip".into(), size: 1 }];
+        let only_zip = vec![AssetDto { name: "source-code.zip".into(), browser_download_url: "https://gitee.com/a.zip".into(), size: 1, digest: None }];
         assert!(pick_asset(&only_zip).is_none());
     }
 
