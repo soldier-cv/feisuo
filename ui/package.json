@@ -12,7 +12,8 @@
     "dev": "vite",
     "prebuild": "node scripts/prepare-phosphor.mjs",
     "build": "vue-tsc && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test:layout": "node ../scripts/test-layout-regression.mjs"
   },
   "dependencies": {
     "@phosphor-icons/web": "^2.1.2",

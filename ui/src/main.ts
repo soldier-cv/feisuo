@@ -1,6 +1,7 @@
 import { createApp } from "vue";
 import { createPinia } from "pinia";
 import App from "./App.vue";
+import { vKeyActivate, vModalFocus } from "./directives/a11y";
 import "./style.css";
 
 /**
@@ -23,4 +24,6 @@ applyStoredTheme();
 
 const app = createApp(App);
 app.use(createPinia());
+app.directive("modal-focus", vModalFocus);
+app.directive("key-activate", vKeyActivate);
 app.mount("#app");

@@ -9,7 +9,7 @@
           :aria-expanded="!sidebarCollapsed"
           :title="sidebarCollapsed ? '展开设备侧栏' : '收起设备侧栏'"
           @mousedown.stop
-          @click.stop="sidebarCollapsed = !sidebarCollapsed"
+          @click.stop="toggleSidebarCollapsed"
         >
           <i class="ph ph-sidebar-simple"></i>
         </button>
@@ -19,8 +19,8 @@
         <h1 class="brand-text">飞梭 Feisuo</h1>
         <span
           class="titlebar-status-dot"
-          :class="{ online: engineOnline }"
-          :title="engineOnline ? `局域网在线 · ${localInfo.local_ip}` : '服务未就绪'"
+          :class="{ online: engineOnline, error: !!engineError }"
+          :title="engineError ? `服务启动失败 · ${engineError}` : engineOnline ? `局域网在线 · ${localInfo.local_ip}` : '正在连接本机服务…'"
         ></span>
       </div>
 
@@ -60,8 +60,8 @@
           <div v-if="!sidebarCollapsed" class="local-meta">
             <strong class="machine-name">{{ localInfo.device_name || '本机电脑' }}</strong>
             <span class="daemon-status">
-              <span class="mini-status-dot" :class="{ active: engineOnline }"></span>
-              {{ engineOnline ? localInfo.local_ip : '服务未就绪' }}
+              <span class="mini-status-dot" :class="{ active: engineOnline, error: !!engineError }"></span>
+              {{ engineError ? '服务启动失败' : engineOnline ? localInfo.local_ip : '连接中…' }}
             </span>
           </div>
           <i v-if="!sidebarCollapsed" class="ph ph-copy local-copy-icon" aria-hidden="true"></i>
@@ -79,7 +79,7 @@
               <span class="roster-group-count">{{ store.myDevices.length }}</span>
             </span>
             <div class="sidebar-header-actions">
-              <button class="icon-action-btn" @click="openDirectConnectModal" title="直连 IP">
+              <button class="icon-action-btn" @click="openDirectConnectModal" title="通过 IP 连接">
                 <i class="ph ph-plus"></i>
               </button>
               <button class="icon-action-btn" @click="refreshDevices()" title="刷新设备">
@@ -91,71 +91,104 @@
           <div
             v-for="dev in store.myDevices"
             :key="dev.device_id"
-            class="device-card-row"
-            :data-device-id="dev.device_id"
-            :title="sidebarCollapsed ? `${dev.device_name || dev.last_ip} · ${dev.presence === 'online' ? '在线' : '离线'}` : undefined"
-            :class="{
-              active: dev.device_id === store.selectedDeviceId && currentTab !== 'settings',
-              offline: dev.presence !== 'online',
-              'drop-target': dragOverDeviceId === dev.device_id && canDropTo(dev),
-              'drop-blocked': dragOverDeviceId === dev.device_id && !canDropTo(dev),
-              'drag-dimmed': isNativeFileDrag && !!dragOverDeviceId && dragOverDeviceId !== dev.device_id,
-            }"
-            v-key-activate
-            role="button"
-            tabindex="0"
-            :aria-pressed="dev.device_id === store.selectedDeviceId"
-            :aria-disabled="dev.presence !== 'online'"
-            @click="selectDevice(dev.device_id)"
-            @contextmenu.prevent="openDeviceMenu(dev, $event)"
-            @dragover.prevent="onDeviceDragOver($event, dev)"
-            @dragleave="onDeviceDragLeave(dev)"
-            @drop.prevent="onDeviceDrop($event, dev)"
+            class="device-card-wrap"
           >
-            <div class="os-icon-box">
-              <i :class="getOsIcon(dev.os_type)"></i>
-              <span
-                class="avatar-presence-dot"
-                :class="{ online: dev.presence === 'online', reconnecting: dev.presence === 'reconnecting' }"
-              ></span>
-            </div>
-            <div v-if="!sidebarCollapsed" class="device-text-col">
-              <div class="device-line1">
-                <span class="device-title">{{ dev.device_name || dev.last_ip || '未知设备' }}</span>
-                <i
-                  v-if="dev.trust_level === 'permanent'"
-                  class="ph-fill ph-shield-check device-trust-glyph trusted"
-                  title="永久信任"
-                ></i>
-                <i
-                  v-else-if="dev.trust_level === 'session'"
-                  class="ph-bold ph-key device-trust-glyph session"
-                  title="每次验证"
-                ></i>
-                <i
-                  v-if="dev.trust_level === 'session' && activeGrants[dev.device_id]?.length"
-                  class="ph-bold ph-timer device-trust-glyph grant"
-                  :title="activeGrants[dev.device_id].map((g) => `${g.scope_label}免确认至 ${humanizeUntil(g.expires_at)}`).join('；')"
-                ></i>
+            <div
+              class="device-card-row"
+              :data-device-id="dev.device_id"
+              :title="deviceRailTooltip(dev)"
+              :class="{
+                active: dev.device_id === store.selectedDeviceId && currentTab !== 'settings',
+                offline: dev.presence !== 'online',
+                'drop-target': dragOverDeviceId === dev.device_id && canDropTo(dev),
+                'drop-blocked': dragOverDeviceId === dev.device_id && !canDropTo(dev),
+                'drag-dimmed': isNativeFileDrag && !!dragOverDeviceId && dragOverDeviceId !== dev.device_id,
+              }"
+              v-key-activate
+              role="button"
+              tabindex="0"
+              :aria-pressed="dev.device_id === store.selectedDeviceId"
+              :aria-disabled="dev.presence !== 'online'"
+              @click="selectDevice(dev.device_id)"
+              @contextmenu.prevent="openDeviceMenu(dev, $event)"
+              @dragover.prevent="onDeviceDragOver($event, dev)"
+              @dragleave="onDeviceDragLeave(dev)"
+              @drop.prevent="onDeviceDrop($event, dev)"
+            >
+              <div class="os-icon-box">
+                <i :class="getOsIcon(dev.os_type)"></i>
+                <span
+                  class="avatar-presence-dot"
+                  :class="{ online: dev.presence === 'online', reconnecting: dev.presence === 'reconnecting' }"
+                ></span>
               </div>
-              <div class="device-line2">
-                <template v-if="dev.presence === 'online'">{{ dev.ip || dev.last_ip }} · 在线</template>
-                <template v-else-if="dev.presence === 'reconnecting'">{{ dev.last_ip }} · 重连中…</template>
-                <template v-else>离线 · {{ dev.last_seen_human || dev.last_ip || '未知' }}</template>
+              <div v-if="!sidebarCollapsed" class="device-text-col">
+                <div class="device-line1">
+                  <span class="device-title">{{ dev.device_name || dev.last_ip || '未知设备' }}</span>
+                  <i
+                    v-if="dev.trust_level === 'permanent'"
+                    class="ph-fill ph-shield-check device-trust-glyph trusted"
+                    title="永久信任"
+                  ></i>
+                  <i
+                    v-else-if="dev.trust_level === 'session'"
+                    class="ph-bold ph-key device-trust-glyph session"
+                    title="每次验证"
+                  ></i>
+                  <i
+                    v-if="dev.trust_level === 'session' && activeGrants[dev.device_id]?.length"
+                    class="ph-bold ph-timer device-trust-glyph grant"
+                    :title="activeGrants[dev.device_id].map((g) => `${g.scope_label}免确认至 ${humanizeUntil(g.expires_at)}`).join('；')"
+                  ></i>
+                </div>
+                <div class="device-line2">
+                  <span>{{ deviceCompactStatus(dev) }}</span>
+                </div>
               </div>
-            </div>
 
-            <div v-if="!sidebarCollapsed" class="device-action-badge">
+              <div v-if="!sidebarCollapsed" class="device-action-badge">
+                <button
+                  type="button"
+                  class="device-detail-toggle"
+                  :aria-expanded="expandedDeviceIds.has(dev.device_id)"
+                  :title="expandedDeviceIds.has(dev.device_id) ? '收起连接详情' : '展开连接详情'"
+                  @click.stop="toggleDeviceDetails(dev.device_id)"
+                >
+                  <i :class="expandedDeviceIds.has(dev.device_id) ? 'ph ph-caret-up' : 'ph ph-caret-down'"></i>
+                </button>
+                <button
+                  type="button"
+                  class="device-menu-trigger"
+                  :class="{ 'is-open': deviceMenuDev?.device_id === dev.device_id }"
+                  :aria-label="`管理 ${dev.device_name || '该设备'}`"
+                  :aria-expanded="deviceMenuDev?.device_id === dev.device_id"
+                  title="更多操作"
+                  @click.stop="openDeviceMenu(dev, $event)"
+                >
+                  <i class="ph-bold ph-dots-three-vertical"></i>
+                </button>
+              </div>
+            </div>
+            <div v-if="!sidebarCollapsed && expandedDeviceIds.has(dev.device_id)" class="device-detail-drawer">
+              <div class="device-detail-item">
+                <span>地址</span>
+                <code>{{ dev.ip || dev.last_ip || '未知' }}</code>
+              </div>
+              <div class="device-detail-item">
+                <span>最近在线</span>
+                <span>{{ dev.presence === 'online' ? '当前在线' : (dev.last_seen_human || '未知') }}</span>
+              </div>
+              <div v-if="dev.peer_version" class="device-detail-item">
+                <span>版本</span>
+                <span>v{{ dev.peer_version }}</span>
+              </div>
               <button
+                v-if="dev.presence !== 'online' && (dev.ip || dev.last_ip)"
                 type="button"
-                class="device-menu-trigger"
-                :class="{ 'is-open': deviceMenuDev?.device_id === dev.device_id }"
-                :aria-label="`管理 ${dev.device_name || '该设备'}`"
-                :aria-expanded="deviceMenuDev?.device_id === dev.device_id"
-                title="更多操作"
-                @click.stop="openDeviceMenu(dev, $event)"
+                class="device-detail-action"
+                @click.stop="probeAndRefreshDevice(dev)"
               >
-                <i class="ph-bold ph-dots-three-vertical"></i>
+                <i class="ph ph-arrows-clockwise"></i> 尝试重新连接
               </button>
             </div>
           </div>
@@ -207,37 +240,51 @@
           </div>
 
           <div v-if="store.roster.length === 0 && !sidebarCollapsed" class="discovery-empty-state">
-            <div class="radar-pulse-ring"><i class="ph ph-broadcast"></i></div>
-            <p role="status" class="discovery-status-text">正在搜索附近设备…</p>
-            <div class="empty-actions-row">
-              <button class="btn-clean-primary" @click="openDirectConnectModal">
-                <i class="ph ph-plus"></i> 直连 IP
-              </button>
-              <button class="btn-clean-subtle" @click="openPairModal('input')">
-                <i class="ph ph-key"></i> 配对码
-              </button>
-            </div>
-            <div v-if="showFirewallHint" class="firewall-hint">
-              <button
-                type="button"
-                class="firewall-hint-summary"
-                :aria-expanded="showFirewallDetail"
-                @click="showFirewallDetail = !showFirewallDetail"
-              >
-                <i class="ph ph-shield-warning"></i>
-                <span>搜不到设备？检查防火墙</span>
-                <i class="ph ph-caret-down" :class="{ rotated: showFirewallDetail }"></i>
-              </button>
-              <div v-if="showFirewallDetail" class="firewall-hint-body">
-                <p>
-                  首次运行或升级后，请在 Windows 防火墙弹窗点击「允许」，否则本机<strong>无法接收</strong>文件。
-                </p>
-                <p class="firewall-hint-how">
-                  手动放行：Windows 安全中心 → 防火墙和网络保护 → 允许应用通过防火墙 → 勾选
-                  <code>feisuo-desktop</code>。
-                </p>
+            <template v-if="engineError">
+              <div class="radar-pulse-ring is-error"><i class="ph ph-warning-octagon"></i></div>
+              <p role="alert" class="discovery-status-text is-error">服务启动失败</p>
+              <p class="discovery-error-detail">{{ engineError }}</p>
+              <div class="empty-actions-row">
+                <button class="btn-clean-primary" @click="refreshDevices()">
+                  <i class="ph ph-arrows-clockwise"></i> 重新检查
+                </button>
               </div>
-            </div>
+            </template>
+            <template v-else>
+              <div class="radar-pulse-ring"><i class="ph ph-broadcast"></i></div>
+              <p role="status" class="discovery-status-text">
+                {{ !engineOnline || isRefreshing ? '连接中，正在搜索附近设备…' : '暂未发现附近设备' }}
+              </p>
+              <div class="empty-actions-row">
+                <button class="btn-clean-primary" @click="openDirectConnectModal">
+                  <i class="ph ph-plus"></i> 通过 IP 连接
+                </button>
+                <button class="btn-clean-subtle" @click="openPairModal('input')">
+                  <i class="ph ph-key"></i> 配对码
+                </button>
+              </div>
+              <div v-if="showFirewallHint" class="firewall-hint">
+                <button
+                  type="button"
+                  class="firewall-hint-summary"
+                  :aria-expanded="showFirewallDetail"
+                  @click="showFirewallDetail = !showFirewallDetail"
+                >
+                  <i class="ph ph-shield-warning"></i>
+                  <span>搜不到设备？检查防火墙</span>
+                  <i class="ph ph-caret-down" :class="{ rotated: showFirewallDetail }"></i>
+                </button>
+                <div v-if="showFirewallDetail" class="firewall-hint-body">
+                  <p>
+                    首次运行或升级后，请在 Windows 防火墙弹窗点击「允许」，否则本机<strong>无法接收</strong>文件。
+                  </p>
+                  <p class="firewall-hint-how">
+                    手动放行：Windows 安全中心 → 防火墙和网络保护 → 允许应用通过防火墙 → 勾选
+                    <code>feisuo-desktop</code>。
+                  </p>
+                </div>
+              </div>
+            </template>
           </div>
         </div>
 
@@ -283,7 +330,7 @@
 
           <div v-if="!sidebarCollapsed" class="save-dir-card">
             <div class="dir-header">
-              <span>保存目录</span>
+              <span>收件箱</span>
               <button type="button" class="dir-open-btn" @click="openReceiveFolder">打开</button>
             </div>
             <div
@@ -1007,7 +1054,7 @@
             </div>
             <div class="tray-dest-line" :title="stagedDestTitle">
               <i class="ph ph-map-pin"></i>
-              <span>落点：{{ stagedDestLabel }}</span>
+              <span>保存到：{{ stagedDestLabel }}</span>
             </div>
             <div class="staged-scroll-rows">
               <div v-for="(file, idx) in stagedFiles" :key="file.path + idx" class="staged-row">
@@ -1039,187 +1086,86 @@
         <!-- ===== Tab 2: 双栏穿梭 ===== -->
         <div v-if="currentTab === 'shuttle'" class="tab-page view-shuttle">
           <h2 class="view-heading-sr">双栏穿梭</h2>
-          <div class="shuttle-side-pane">
-            <div class="shuttle-pane-header">
-              <div class="pane-name">
-                <i class="ph-bold ph-hard-drive"></i>
-                <span class="pane-name-text">{{ localVolumeMode ? "本机磁盘" : "本机落盘目录" }}</span>
-                <span class="pane-count">{{ localDiskFiles.length }}</span>
-              </div>
-              <div class="pane-header-actions">
-                <button
-                  class="pane-refresh-btn"
-                  :disabled="localParentPath === null"
-                  @click="goLocalParent"
-                  title="返回上一级"
-                >
-                  <i class="ph ph-arrow-u-up-left"></i>
-                </button>
-                <button class="pane-refresh-btn" @click="loadLocalFiles()" title="刷新">
-                  <i class="ph ph-arrows-clockwise" :class="{ spinning: isLoadingLocal }"></i>
-                </button>
-              </div>
-            </div>
-            <!-- 合并后的单行路径栏（卷下拉 + 可点击面包屑 + 复制完整路径） -->
-            <div class="pane-address-bar" :title="localAddressDisplay">
-              <div
-                v-if="localVolumes.length > 0 || localPlaces.length > 0"
-                class="custom-dropdown-wrap"
-              >
-                <button
-                  type="button"
-                  class="custom-dropdown-trigger"
-                  :class="{ 'is-active': localDropdownOpen }"
-                  @click="localDropdownOpen = !localDropdownOpen"
-                  title="选择要浏览的位置"
-                >
-                  <i class="ph ph-hard-drives"></i>
-                  <span class="dropdown-trigger-text">{{ localCurrentLabel }}</span>
-                  <i class="ph ph-caret-down dropdown-trigger-caret" :class="{ 'is-open': localDropdownOpen }"></i>
-                </button>
-                <div v-if="localDropdownOpen" class="custom-dropdown-panel">
-                  <button
-                    type="button"
-                    class="dropdown-menu-item"
-                    :class="{ 'is-selected': localRootToken === '' }"
-                    @click="handlePickLocalToken('')"
-                  >
-                    <i class="ph ph-tray"></i>
-                    <span class="item-main-text">{{ receiveRootLabel }}</span>
-                    <span class="item-tag-text">收件目录</span>
-                  </button>
-                  <div v-if="localPlaces.length > 0" class="dropdown-group-header">常用位置</div>
-                  <button
-                    v-for="p in localPlaces"
-                    :key="p.key"
-                    type="button"
-                    class="dropdown-menu-item"
-                    :class="{ 'is-selected': localRootToken === 'p:' + p.key }"
-                    @click="handlePickLocalToken('p:' + p.key)"
-                    :title="p.path"
-                  >
-                    <i class="ph ph-folder"></i>
-                    <span class="item-main-text">{{ p.label }}</span>
-                  </button>
-                  <div v-if="localVolumes.length > 0" class="dropdown-group-header">本地磁盘</div>
-                  <button
-                    v-for="v in localVolumes"
-                    :key="v.id"
-                    type="button"
-                    class="dropdown-menu-item"
-                    :class="{ 'is-selected': localRootToken === 'v:' + v.id }"
-                    @click="handlePickLocalToken('v:' + v.id)"
-                  >
-                    <i class="ph ph-hard-drive"></i>
-                    <span class="item-main-text">{{ v.label }}</span>
-                    <span v-if="v.free_bytes > 0" class="item-sub-text">剩 {{ formatRemoteVolumeSize(v.free_bytes) }}</span>
-                  </button>
-                </div>
-              </div>
-              <div class="pane-breadcrumb">
-                <template v-for="(c, ci) in localCrumbs" :key="c.path + ci">
-                  <i v-if="ci > 0" class="ph ph-caret-right crumb-sep"></i>
-                  <button
-                    class="crumb-item"
-                    :class="{ 'is-current': ci === localCrumbs.length - 1 }"
-                    @click="goLocalCrumb(c.path)"
-                  >
-                    {{ c.label }}
-                  </button>
-                </template>
-              </div>
-              <button
-                type="button"
-                class="crumb-copy-btn"
-                :title="'复制路径：' + localAddressDisplay"
-                @click="copyText(localAddressDisplay)"
-              >
-                <i class="ph ph-copy"></i>
-              </button>
-            </div>
-            <div v-if="localTruncated" class="pane-truncated-hint">
-              <i class="ph ph-warning"></i>
-              共 {{ localTotal }} 项，已显示 {{ localDiskFiles.length }} 项
-            </div>
-            <div
-              class="shuttle-items-scroll"
-              :class="{ 'is-drop-armed': shuttleDropArmed('local') }"
-              :aria-busy="isLoadingLocal"
-              @dragover="onShuttlePaneDragOver($event, 'local')"
-              @drop="onShuttlePaneDrop($event, 'local')"
-            >
-              <div
-                v-if="isLoadingLocal && localDiskFiles.length === 0"
-                class="shuttle-skeleton-stack"
-                aria-hidden="true"
-              >
-                <div v-for="n in 6" :key="'local-skel-' + n" class="shuttle-file-line is-skeleton">
-                  <div class="check-box-square skeleton-block"></div>
-                  <i class="ph ph-file skeleton-glyph"></i>
-                  <span class="file-label-col">
-                    <span class="skeleton-block" :style="{ width: 40 + ((n * 17) % 45) + '%' }"></span>
-                  </span>
-                  <span class="file-size-col"><span class="skeleton-block" style="width: 34px"></span></span>
-                </div>
-              </div>
-              <div
-                v-for="item in localDiskFiles"
-                :key="localEntryKey(item)"
-                class="shuttle-file-line"
-                :class="{
-                  'is-selected': selectedLocalNames.has(localEntryKey(item)),
-                  'is-drop-armed': shuttleDropArmed('remote')
-                }"
-                draggable="true"
-                v-key-activate
-                role="button"
-                tabindex="0"
-                :aria-pressed="item.is_dir ? undefined : selectedLocalNames.has(localEntryKey(item))"
-                @dragstart="onShuttleRowDragStart($event, 'local', item)"
-                @dragend="onShuttleRowDragEnd"
-                @click="item.is_dir ? enterLocalDir(item.name) : toggleLocalSelection(item)"
-              >
-                <div class="check-box-square">
-                  <i v-if="!item.is_dir && selectedLocalNames.has(localEntryKey(item))" class="ph-bold ph-check"></i>
-                  <i v-else-if="item.is_dir" class="ph-bold ph-caret-right"></i>
-                </div>
-                <i :class="item.is_dir ? 'ph-fill ph-folder file-glyph dir' : getFileIcon(item.name)"></i>
-                <span class="file-label-col" :title="item.name + ' · ' + item.modified">{{ item.name }}</span>
-                <span class="file-size-col">{{ item.size_formatted }}</span>
-                <button
-                  v-if="item.is_dir"
-                  class="dir-send-btn"
-                  :class="{ 'is-on': selectedLocalNames.has(localEntryKey(item)) }"
-                  :disabled="isConcurrencyFull"
-                  :title="
-                    selectedLocalNames.has(localEntryKey(item))
-                      ? '取消选择整个文件夹'
-                      : '把整个文件夹（含子目录）加入待发'
-                  "
-                  @click.stop="toggleLocalSelection(item)"
-                >
-                  <i class="ph ph-folder-plus"></i>
-                </button>
-              </div>
-              <button
-                v-if="localTruncated"
-                class="load-more-btn"
-                :disabled="isLoadingLocal"
-                @click="loadMoreLocal"
-              >
-                <i v-if="isLoadingLocal" class="ph ph-circle-notch spinning"></i>
-                <template v-else>加载更多</template>
-              </button>
-              <div v-if="localMessage" class="shuttle-empty-tip">{{ localMessage }}</div>
-            </div>
-          </div>
+          <FilePane
+            side="local"
+            :focused="activeShuttlePane === 'local'"
+            header-icon="ph-bold ph-hard-drive"
+            :header-title="localVolumeMode ? '本机磁盘' : '收件箱'"
+            :can-go-parent="localParentPath !== null"
+            refresh-title="刷新 (F5)"
+            :loading="isLoadingLocal"
+            :address-display="localAddressDisplay"
+            :current-label="localCurrentLabel"
+            :root-token="localRootToken"
+            :inbox-tag="receiveRootLabel"
+            volume-group-title="本机磁盘"
+            :volumes="localVolumes"
+            :places="localPlaces"
+            :crumbs="localVisibleCrumbs"
+            :dropdown-open="localDropdownOpen"
+            :favorites="localFavorites"
+            :recent-dirs="localRecentDirs"
+            :is-current-favorite="isLocalCurrentFavorite"
+            :show-favorite-toggle="true"
+            :format-volume-size="formatRemoteVolumeSize"
+            :search-query="localPaneControls.searchQuery.value"
+            search-aria-label="搜索本机当前目录"
+            sort-aria-label="本机列表排序"
+            :sort-field="localPaneControls.sortField.value"
+            :sort-dir="localPaneControls.sortDir.value"
+            :sort-options="SORT_OPTIONS"
+            :truncated="localTruncated"
+            :total-count="localTotal"
+            :loaded-count="localDiskFiles.length"
+            :filtered-items="localPaneControls.filteredItems.value"
+            :selected-keys="selectedLocalNames"
+            :key-of="localEntryKey"
+            :file-icon-of="getFileIcon"
+            dir-checkbox-title="选择整个文件夹用于发送（发送前会预览确认）"
+            :can-preview-file="canPreviewLocalEntry"
+            :drop-armed-self="shuttleDropArmed('local')"
+            :drop-armed-opposite="shuttleDropArmed('remote')"
+            drop-banner-icon="ph-bold ph-download-simple"
+            :drop-banner-text="shuttleDrag ? '松手取回 ' + shuttleDrag.names.length + ' 项 → ' + fetchDestInfo.shortLabel + (fetchDestInfo.fallback ? '（浏览本机磁盘时仅写入收件箱）' : '') : ''"
+            :empty-message="localMessage"
+            :selection-summary-text="localSelectionSummaryText"
+            :dest-fallback="fetchDestInfo.fallback"
+            dest-icon="ph ph-tray-arrow-down"
+            :dest-short-label="fetchDestInfo.shortLabel"
+            :dest-full-hint="fetchDestInfo.fullHint"
+            @focus-pane="activeShuttlePane = 'local'"
+            @go-parent="goLocalParent"
+            @refresh="loadLocalFiles()"
+            @toggle-dropdown="localDropdownOpen = !localDropdownOpen"
+            @pick-token="handlePickLocalToken"
+            @pick-crumb="goLocalCrumb"
+            @copy-path="copyText(localAddressDisplay)"
+            @toggle-favorite="toggleLocalFavorite"
+            @pick-bookmark="openLocalBookmark"
+            @remove-favorite="shuttleBookmarks.removeFavorite($event)"
+            @clear-recent="shuttleBookmarks.clearRecent()"
+            @update:search-query="localPaneControls.searchQuery.value = $event"
+            @toggle-sort="localPaneControls.toggleSort($event)"
+            @pane-dragover="onShuttlePaneDragOver($event, 'local')"
+            @pane-drop="onShuttlePaneDrop($event, 'local')"
+            @row-select="(item, ev) => { activeShuttlePane = 'local'; localPaneControls.handleRowSelect(item, ev); }"
+            @open-dir="enterLocalDir"
+            @preview-file="openLocalFilePreview"
+            @row-dragstart="(ev, item) => onShuttleRowDragStart(ev, 'local', item)"
+            @row-dragend="onShuttleRowDragEnd"
+            @load-more="loadMoreLocal"
+            @select-all="localPaneControls.selectAllVisible()"
+            @invert-selection="localPaneControls.invertVisible()"
+            @clear-selection="localPaneControls.clearSelection()"
+            @switch-inbox="handlePickLocalToken('')"
+          />
 
           <div class="shuttle-control-divider">
             <button
               class="shuttle-op-button send-op"
               :disabled="selectedLocalNames.size === 0 || !store.selectedDevice || isConcurrencyFull"
               @click="shuttleSend"
-              :title="'把选中的 ' + selectedLocalNames.size + ' 项送到对方 ' + sendDestLabel"
+              :title="'把选中的 ' + selectedLocalNames.size + ' 项发送到对方 · ' + sendDestLabel"
             >
               <i class="ph-bold ph-arrow-right"></i>
               <span>发送{{ selectedLocalNames.size > 0 ? ` (${selectedLocalNames.size})` : '' }}</span>
@@ -1227,173 +1173,87 @@
             <button
               class="shuttle-op-button fetch-op"
               :disabled="selectedRemoteNames.size === 0 || !store.selectedDevice || isConcurrencyFull"
-              @click="shuttleFetch"
-              :title="'把选中的 ' + selectedRemoteNames.size + ' 项取回 ' + fetchDestLabel"
+              @click="shuttleFetch()"
+              :title="'把选中的 ' + selectedRemoteNames.size + ' 项取回本机 · ' + fetchDestLabel"
             >
               <i class="ph-bold ph-arrow-left"></i>
               <span>取回{{ selectedRemoteNames.size > 0 ? ` (${selectedRemoteNames.size})` : '' }}</span>
             </button>
           </div>
 
-          <div class="shuttle-side-pane">
-            <div class="shuttle-pane-header">
-              <div class="pane-name">
-                <i class="ph-bold ph-device-mobile"></i>
-                <span class="pane-name-text" :title="store.selectedDevice?.device_name">{{ store.selectedDevice?.device_name || '对端存储' }}</span>
-                <span class="pane-count">{{ remoteDiskFiles.length }}</span>
-              </div>
-              <div class="pane-header-actions">
-                <button
-                  class="pane-refresh-btn"
-                  :disabled="remoteParentPath === null"
-                  @click="goRemoteParent"
-                  title="返回上一级"
-                >
-                  <i class="ph ph-arrow-u-up-left"></i>
-                </button>
-                <button class="pane-refresh-btn" @click="loadRemoteFiles()" title="刷新对端目录">
-                  <i class="ph ph-arrows-clockwise" :class="{ spinning: isLoadingRemote }"></i>
-                </button>
-              </div>
-            </div>
-            <!-- 合并后的单行路径栏（卷下拉 + 可点击面包屑 + 复制完整路径） -->
-            <div class="pane-address-bar" :title="remoteAddressDisplay">
-              <div
-                v-if="remoteVolumes.length > 0 || remotePlaces.length > 0"
-                class="custom-dropdown-wrap"
-              >
-                <button
-                  type="button"
-                  class="custom-dropdown-trigger"
-                  :class="{ 'is-active': remoteDropdownOpen }"
-                  @click="remoteDropdownOpen = !remoteDropdownOpen"
-                  title="选择要浏览的位置"
-                >
-                  <i class="ph ph-hard-drives"></i>
-                  <span class="dropdown-trigger-text">{{ remoteCurrentLabel }}</span>
-                  <i class="ph ph-caret-down dropdown-trigger-caret" :class="{ 'is-open': remoteDropdownOpen }"></i>
-                </button>
-                <div v-if="remoteDropdownOpen" class="custom-dropdown-panel">
-                  <div v-if="remotePlaces.length > 0" class="dropdown-group-header">常用位置</div>
-                  <button
-                    v-for="p in remotePlaces"
-                    :key="p.key"
-                    type="button"
-                    class="dropdown-menu-item"
-                    :class="{ 'is-selected': remoteRootToken === 'p:' + p.key }"
-                    @click="handlePickRemoteToken('p:' + p.key)"
-                    :title="p.path"
-                  >
-                    <i class="ph ph-folder"></i>
-                    <span class="item-main-text">{{ p.label }}</span>
-                  </button>
-                  <div v-if="remoteVolumes.length > 0" class="dropdown-group-header">磁盘</div>
-                  <button
-                    v-for="v in remoteVolumes"
-                    :key="v.id"
-                    type="button"
-                    class="dropdown-menu-item"
-                    :class="{ 'is-selected': remoteRootToken === 'v:' + v.id }"
-                    @click="handlePickRemoteToken('v:' + v.id)"
-                  >
-                    <i class="ph ph-hard-drive"></i>
-                    <span class="item-main-text">{{ v.label }}</span>
-                    <span v-if="v.free_bytes > 0" class="item-sub-text">剩 {{ formatRemoteVolumeSize(v.free_bytes) }}</span>
-                  </button>
-                </div>
-              </div>
-              <div class="pane-breadcrumb">
-                <template v-for="(c, ci) in remoteCrumbs" :key="c.path + ci">
-                  <i v-if="ci > 0" class="ph ph-caret-right crumb-sep"></i>
-                  <button
-                    class="crumb-item"
-                    :class="{ 'is-current': ci === remoteCrumbs.length - 1 }"
-                    @click="goRemoteCrumb(c.path)"
-                  >
-                    {{ c.label }}
-                  </button>
-                </template>
-              </div>
-              <button
-                type="button"
-                class="crumb-copy-btn"
-                :title="'复制路径：' + remoteAddressDisplay"
-                @click="copyText(remoteAddressDisplay)"
-              >
-                <i class="ph ph-copy"></i>
-              </button>
-            </div>
-            <div v-if="remoteTruncated" class="pane-truncated-hint">
-              <i class="ph ph-warning"></i>
-              共 {{ remoteTotal }} 项，已显示 {{ remoteDiskFiles.length }} 项
-            </div>
-            <div
-              class="shuttle-items-scroll"
-              :class="{ 'is-drop-armed': shuttleDropArmed('remote') }"
-              :aria-busy="isLoadingRemote"
-              @dragover="onShuttlePaneDragOver($event, 'remote')"
-              @drop="onShuttlePaneDrop($event, 'remote')"
-            >
-              <div
-                v-if="isLoadingRemote && remoteDiskFiles.length === 0"
-                class="shuttle-skeleton-stack"
-                aria-hidden="true"
-              >
-                <div v-for="n in 6" :key="'remote-skel-' + n" class="shuttle-file-line is-skeleton">
-                  <div class="check-box-square skeleton-block"></div>
-                  <i class="ph ph-file skeleton-glyph"></i>
-                  <span class="file-label-col">
-                    <span class="skeleton-block" :style="{ width: 40 + ((n * 23) % 45) + '%' }"></span>
-                  </span>
-                  <span class="file-size-col"><span class="skeleton-block" style="width: 34px"></span></span>
-                </div>
-              </div>
-              <div
-                v-for="item in remoteDiskFiles"
-                :key="remoteEntryKey(item)"
-                class="shuttle-file-line"
-                :class="{
-                  'is-selected': selectedRemoteNames.has(remoteEntryKey(item)),
-                  'is-drop-armed': shuttleDropArmed('local')
-                }"
-                draggable="true"
-                v-key-activate
-                role="button"
-                tabindex="0"
-                :aria-pressed="item.is_dir ? undefined : selectedRemoteNames.has(remoteEntryKey(item))"
-                @dragstart="onShuttleRowDragStart($event, 'remote', item)"
-                @dragend="onShuttleRowDragEnd"
-                @click="item.is_dir ? enterRemoteDir(item.name) : toggleRemoteSelection(item)"
-              >
-                <div class="check-box-square">
-                  <i v-if="!item.is_dir && selectedRemoteNames.has(remoteEntryKey(item))" class="ph-bold ph-check"></i>
-                  <i v-else-if="item.is_dir" class="ph-bold ph-caret-right"></i>
-                </div>
-                <i :class="item.is_dir ? 'ph-fill ph-folder file-glyph dir' : getFileIcon(item.name)"></i>
-                <span class="file-label-col" :title="item.name + ' · ' + item.modified">{{ item.name }}</span>
-                <span class="file-size-col">{{ item.size_formatted }}</span>
-                <button
-                  v-if="item.is_dir"
-                  class="dir-send-btn dir-pull-btn"
-                  :disabled="isConcurrencyFull"
-                  title="取回整个文件夹（递归展开，保留目录层级）"
-                  @click.stop="pullRemoteDir(item.name)"
-                >
-                  <i class="ph ph-folder-minus"></i>
-                </button>
-              </div>
-              <button
-                v-if="remoteTruncated"
-                class="load-more-btn"
-                :disabled="isLoadingRemote"
-                @click="loadMoreRemote"
-              >
-                <i v-if="isLoadingRemote" class="ph ph-circle-notch spinning"></i>
-                <template v-else>加载更多</template>
-              </button>
-              <div v-if="remoteMessage" class="shuttle-empty-tip">{{ remoteMessage }}</div>
-            </div>
-          </div>
+          <FilePane
+            side="remote"
+            :focused="activeShuttlePane === 'remote'"
+            :header-icon="getOsIcon(store.selectedDevice?.os_type || '')"
+            :header-title="store.selectedDevice?.device_name || '对方文件'"
+            :can-go-parent="remoteParentPath !== null"
+            refresh-title="刷新对方目录 (F5)"
+            :loading="isLoadingRemote"
+            :address-display="remoteAddressDisplay"
+            :current-label="remoteCurrentLabel"
+            :root-token="remoteRootToken"
+            inbox-tag="可写入"
+            volume-group-title="对方磁盘"
+            :volumes="remoteVolumes"
+            :places="remotePlaces"
+            :crumbs="remoteVisibleCrumbs"
+            :dropdown-open="remoteDropdownOpen"
+            :favorites="remoteFavorites"
+            :recent-dirs="remoteRecentDirs"
+            :is-current-favorite="isRemoteCurrentFavorite"
+            :show-favorite-toggle="!!store.selectedDevice"
+            :format-volume-size="formatRemoteVolumeSize"
+            :search-query="remotePaneControls.searchQuery.value"
+            search-aria-label="搜索对方当前目录"
+            sort-aria-label="对方列表排序"
+            :sort-field="remotePaneControls.sortField.value"
+            :sort-dir="remotePaneControls.sortDir.value"
+            :sort-options="SORT_OPTIONS"
+            :truncated="remoteTruncated"
+            :total-count="remoteTotal"
+            :loaded-count="remoteDiskFiles.length"
+            :filtered-items="remotePaneControls.filteredItems.value"
+            :selected-keys="selectedRemoteNames"
+            :key-of="remoteEntryKey"
+            :file-icon-of="getFileIcon"
+            :disable-dir-checkbox="!remoteSupportsFolderPull"
+            :dir-checkbox-title="remoteSupportsFolderPull ? '选择整个文件夹用于取回（保留目录层级）' : '对方版本较旧，不支持整夹取回，请进入文件夹逐个选择'"
+            :can-preview-file="() => false"
+            :drop-armed-self="shuttleDropArmed('remote')"
+            :drop-armed-opposite="shuttleDropArmed('local')"
+            drop-banner-icon="ph-bold ph-upload-simple"
+            :drop-banner-text="shuttleDrag ? '松手发送 ' + shuttleDrag.names.length + ' 项 → ' + sendDestInfo.shortLabel + (sendDestInfo.fallback ? '（浏览对方磁盘时仅写入收件箱）' : '') : ''"
+            :empty-message="remoteMessage"
+            :selection-summary-text="remoteSelectionSummaryText"
+            :dest-fallback="sendDestInfo.fallback"
+            dest-icon="ph ph-tray-arrow-up"
+            :dest-short-label="sendDestInfo.shortLabel"
+            :dest-full-hint="sendDestInfo.fullHint"
+            @focus-pane="activeShuttlePane = 'remote'"
+            @go-parent="goRemoteParent"
+            @refresh="loadRemoteFiles()"
+            @toggle-dropdown="remoteDropdownOpen = !remoteDropdownOpen"
+            @pick-token="handlePickRemoteToken"
+            @pick-crumb="goRemoteCrumb"
+            @copy-path="copyText(remoteAddressDisplay)"
+            @toggle-favorite="toggleRemoteFavorite"
+            @pick-bookmark="openRemoteBookmark"
+            @remove-favorite="shuttleBookmarks.removeFavorite($event, store.selectedDeviceId)"
+            @clear-recent="shuttleBookmarks.clearRecent(store.selectedDeviceId)"
+            @update:search-query="remotePaneControls.searchQuery.value = $event"
+            @toggle-sort="remotePaneControls.toggleSort($event)"
+            @pane-dragover="onShuttlePaneDragOver($event, 'remote')"
+            @pane-drop="onShuttlePaneDrop($event, 'remote')"
+            @row-select="(item, ev) => { activeShuttlePane = 'remote'; remotePaneControls.handleRowSelect(item, ev); }"
+            @open-dir="enterRemoteDir"
+            @row-dragstart="(ev, item) => onShuttleRowDragStart(ev, 'remote', item)"
+            @row-dragend="onShuttleRowDragEnd"
+            @load-more="loadMoreRemote"
+            @select-all="remotePaneControls.selectAllVisible()"
+            @invert-selection="remotePaneControls.invertVisible()"
+            @clear-selection="remotePaneControls.clearSelection()"
+            @switch-inbox="handlePickRemoteToken('')"
+          />
         </div>
 
         <!-- ===== Tab 3: 传输记录 ===== -->
@@ -1736,7 +1596,7 @@
 
               <div class="setting-item-block">
                 <div class="setting-desc-text">
-                  <strong>保存目录</strong>
+                  <strong>收件箱位置</strong>
                   <span class="path-mono">{{ localInfo.receive_dir }}</span>
                 </div>
                 <div class="setting-action-group">
@@ -1993,38 +1853,19 @@
       <button class="banner-close" @click="engineError = ''" title="知道了"><i class="ph ph-x"></i></button>
     </div>
 
-    <!-- 4. 底部实时传输进度条 -->
-    <footer v-if="activeProgress" class="desktop-speed-dock" :class="{ failed: activeProgress.settled === 'failed' || activeProgress.settled === 'cancelled' }">
-      <div class="speed-dock-meta">
-        <button type="button" class="speed-file-title" @click="showActiveTransfersModal = true" style="cursor: pointer" title="点击查看所有进行中的任务列表">
-          <i class="ph-bold" :class="activeProgress.settled ? (activeProgress.settled === 'ok' ? 'ph-check' : 'ph-warning') : 'ph-arrows-clockwise spinning'"></i>
-          {{ progressDockLabel }}：
-          <strong :title="activeProgress.current_file">{{ activeProgress.current_file }}</strong>
-        </button>
-        <div class="speed-dock-actions">
-          <span class="speed-bandwidth-rate">{{ activeProgress.speedFormatted }}</span>
-          <button
-            class="speed-dock-list-btn"
-            title="查看当前所有进行中的传输任务清单"
-            @click.stop="showActiveTransfersModal = true"
-          >
-            <i class="ph ph-list-dashes"></i>
-            任务列表 ({{ runningCount }})
-          </button>
-          <button
-            v-if="!activeProgress.settled"
-            class="speed-dock-cancel-btn"
-            title="取消当前传输"
-            @click.stop="cancelActiveTransfer()"
-          >
-            取消
-          </button>
-        </div>
-      </div>
-      <div class="speed-dock-track">
-        <div class="speed-dock-fill" :style="{ transform: `scaleX(${activeProgress.progress_percent / 100})` }"></div>
-      </div>
-    </footer>
+    <!-- 4. 底部实时传输进度条（独立组件 TransferSpeedDock，支持非模态可折叠队列） -->
+    <TransferSpeedDock
+      :active-progress="activeProgress"
+      :cards="activeTransferCards"
+      :expanded="speedDockExpanded"
+      :label="progressDockLabel"
+      :active-eta="activeProgressEta"
+      :eta-of="taskEtaText"
+      @toggle-expanded="speedDockExpanded = !speedDockExpanded"
+      @open-modal="showActiveTransfersModal = true"
+      @open-folder="openReceiveFolder"
+      @cancel="cancelActiveTransfer($event)"
+    />
 
     <!-- 5. 直连设备 IP -->
     <div v-if="showDirectConnectDialog" class="fluent-modal-overlay" @click.self="showDirectConnectDialog = false">
@@ -2037,7 +1878,7 @@
         tabindex="-1"
       >
         <div class="modal-dialog-titlebar">
-          <h3 id="direct-connect-title">直连设备 IP</h3>
+          <h3 id="direct-connect-title">通过 IP 连接</h3>
           <button class="modal-close-icon" @click="showDirectConnectDialog = false" title="关闭"><i class="ph ph-x"></i></button>
         </div>
         <div class="pair-view-content">
@@ -2468,6 +2309,58 @@
       </div>
     </div>
 
+    <!-- 本机文件按需只读预览弹窗（FS-16） -->
+    <FilePreviewModal
+      :preview="filePreviewState"
+      :loading="filePreviewLoading"
+      @close="closeFilePreview"
+      @locate="openFileInFolder($event)"
+    />
+
+    <!-- 待发清单保存位置冲突确认弹窗（FS-06） -->
+    <div v-if="destConflictDialog" class="fluent-modal-overlay" @click.self="resolveDestConflict('cancel')">
+      <div
+        v-modal-focus
+        class="fluent-modal-dialog dest-conflict-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="dest-conflict-title"
+        tabindex="-1"
+      >
+        <div class="modal-dialog-titlebar">
+          <h3 id="dest-conflict-title">
+            <i class="ph-bold ph-warning-circle"></i>
+            待发清单保存位置不同
+          </h3>
+          <button class="modal-close-icon" @click="resolveDestConflict('cancel')" title="关闭">
+            <i class="ph ph-x"></i>
+          </button>
+        </div>
+        <div class="dest-conflict-body">
+          <p class="dest-conflict-desc">
+            当前待发清单中已有 {{ destConflictDialog.currentCount }} 项将保存到
+            <strong>{{ formatDestPath(destConflictDialog.currentDest) }}</strong>，
+            本次新增的 {{ destConflictDialog.nextCount }} 项目标位置为
+            <strong>{{ formatDestPath(destConflictDialog.nextDest) }}</strong>。
+          </p>
+          <div class="dest-conflict-actions">
+            <button type="button" class="btn-fluent-primary" @click="resolveDestConflict('replace_list')">
+              清空原清单，按新位置添加
+            </button>
+            <button type="button" class="btn-fluent-secondary" @click="resolveDestConflict('use_new')">
+              全部改存到 {{ formatDestPath(destConflictDialog.nextDest) }}
+            </button>
+            <button type="button" class="btn-fluent-secondary" @click="resolveDestConflict('keep_current')">
+              保留原位置（{{ formatDestPath(destConflictDialog.currentDest) }}）并追加
+            </button>
+            <button type="button" class="btn-fluent-secondary" @click="resolveDestConflict('cancel')">
+              取消本次添加
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <!-- 7.7 传输记录：文件完整路径清单弹窗 -->
     <div v-if="showPathsModal && selectedLogForPaths" class="fluent-modal-overlay" @click.self="showPathsModal = false">
       <div
@@ -2602,7 +2495,9 @@
                 <i :class="item.direction === 'Receive' ? 'ph-bold ph-arrow-down-left' : 'ph-bold ph-arrow-up-right'"></i>
                 <span>{{ item.direction === 'Receive' ? '接收自' : '发送至' }} {{ item.peer_device_name || '对端设备' }}</span>
               </div>
-              <span class="card-speed-badge">{{ item.speedFormatted }}</span>
+              <span class="card-speed-badge">
+                {{ Math.round(item.progress_percent) }}% · {{ item.speedFormatted }}<template v-if="!item.settled && taskEtaText(item)"> · {{ taskEtaText(item) }}</template>
+              </span>
             </div>
             <div class="card-file-row">
               <i class="ph ph-file-text"></i>
@@ -2656,9 +2551,20 @@
                   <i class="ph ph-x"></i>
                   取消
                 </button>
-                <span v-else class="card-settled-text" :class="item.settled">
-                  {{ item.settled === 'ok' ? '已完成' : (item.settled === 'cancelled' ? '已取消' : '失败') }}
-                </span>
+                <template v-else>
+                  <button
+                    v-if="item.settled === 'ok' && item.direction === 'Receive'"
+                    type="button"
+                    class="dock-queue-btn"
+                    title="打开收件箱目录"
+                    @click="openReceiveFolder"
+                  >
+                    打开目录
+                  </button>
+                  <span class="card-settled-text" :class="item.settled">
+                    {{ item.settled === 'ok' ? '已完成' : (item.settled === 'cancelled' ? '已取消' : '失败') }}
+                  </span>
+                </template>
               </div>
             </div>
           </div>
@@ -2705,6 +2611,18 @@ import {
   nextTick
 } from "vue";
 import { useDeviceStore } from "./stores/deviceStore";
+import FilePane from "./components/shuttle/FilePane.vue";
+import FilePreviewModal from "./components/shuttle/FilePreviewModal.vue";
+import TransferSpeedDock from "./components/TransferSpeedDock.vue";
+import { useShuttlePaneControls, type PaneBookmarkEntry } from "./composables/useShuttleSelection";
+import { useShuttleBookmarks } from "./composables/useShuttleBookmarks";
+import { modalStack, vKeyActivate, vModalFocus } from "./directives/a11y";
+import {
+  summarizeSelection,
+  formatRemainingEta,
+  type SortField,
+  type DirStatCacheEntry,
+} from "./utils/shuttleList";
 import CustomSelect, { type SelectOption } from "./components/CustomSelect.vue";
 import {
   FeisuoBridge,
@@ -2776,7 +2694,35 @@ type TabName = "send" | "shuttle" | "log" | "settings";
 type PathOrigin = "drop" | "input";
 
 const currentTab = ref<TabName>("send");
-const sidebarCollapsed = ref(false);
+const NARROW_SIDEBAR_BREAKPOINT = 860;
+const sidebarCollapsed = ref(
+  typeof window !== "undefined" ? window.innerWidth <= NARROW_SIDEBAR_BREAKPOINT : false
+);
+/** 用户是否在当前视口区间手动指定了侧栏展开/收起态 */
+const sidebarManualOverride = ref<boolean | null>(null);
+
+function syncSidebarForViewport() {
+  if (typeof window === "undefined") return;
+  const isNarrow = window.innerWidth <= NARROW_SIDEBAR_BREAKPOINT;
+  if (isNarrow) {
+    if (sidebarManualOverride.value === null) {
+      sidebarCollapsed.value = true;
+    }
+  } else {
+    // 拉回宽屏后解除窄窗覆盖，恢复用户展开意愿
+    if (sidebarManualOverride.value === true) {
+      sidebarManualOverride.value = null;
+    }
+    if (sidebarManualOverride.value === null) {
+      sidebarCollapsed.value = false;
+    }
+  }
+}
+
+function toggleSidebarCollapsed() {
+  sidebarCollapsed.value = !sidebarCollapsed.value;
+  sidebarManualOverride.value = !sidebarCollapsed.value;
+}
 const showPathInput = ref(false);
 const historyFilter = ref<"all" | "recv" | "send" | "failed">("all");
 const deviceMenuDev = ref<DeviceRosterEntry | null>(null);
@@ -3287,6 +3233,24 @@ const activeProgress = computed(() => {
 });
 
 /** 底部进度条文案。结束后不能继续说「正在」。 */
+const speedDockExpanded = ref(false);
+
+function taskEtaText(task: {
+  bytes_transferred: number;
+  total_bytes: number;
+  speed_bytes_per_sec: number;
+  settled: string | null;
+}): string {
+  if (task.settled) return "";
+  return formatRemainingEta(task.bytes_transferred, task.total_bytes, task.speed_bytes_per_sec);
+}
+
+const activeProgressEta = computed(() => {
+  const p = activeProgress.value;
+  if (!p || p.settled) return "";
+  return formatRemainingEta(p.bytes_transferred, p.total_bytes, p.speed_bytes_per_sec);
+});
+
 const progressDockLabel = computed(() => {
   const p = activeProgress.value;
   if (!p) return "";
@@ -3416,21 +3380,22 @@ function stagedRowTitle(f: StagedFile): string {
  *
  * 一行字的成本，换掉一次"文件呢？"，值得。
  */
+function formatDestPath(subPath: string): string {
+  const clean = (subPath || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  return clean ? `收件箱 / ${clean.split("/").join(" / ")}` : "收件箱";
+}
+
 const stagedDestLabel = computed(() => {
   const dev = store.selectedDevice;
   if (!dev) return "尚未选择设备";
-  const sub = pendingDestSubPath.value;
-  return sub ? `${dev.device_name} 的 ${sub}` : `${dev.device_name} 的收件目录`;
+  return `${dev.device_name} · ${formatDestPath(pendingDestSubPath.value)}`;
 });
 
 /** 落点那一行的完整说法，挂在发送按钮的 title 上（D21） */
 const stagedDestTitle = computed(() => {
   const dev = store.selectedDevice;
   if (!dev) return "请先在左侧选择目标设备";
-  const sub = pendingDestSubPath.value;
-  return sub
-    ? `发送到 ${dev.device_name} 的 ${sub}（对方收件目录下的这一层）`
-    : `发送到 ${dev.device_name} 的收件目录根层`;
+  return `发送到 ${dev.device_name} 的 ${formatDestPath(pendingDestSubPath.value)}`;
 });
 
 // ---------------- 配对 ----------------
@@ -3814,106 +3779,10 @@ let unlisteners: Array<() => void> = [];
 //
 // 用 capture 阶段是为了抢在页面滚动之前 —— 滚动是默认动作,
 // 在冒泡阶段已经发生得太晚。
-const vKeyActivate = {
-  mounted(el: HTMLElement) {
-    el.addEventListener("keydown", (e: KeyboardEvent) => {
-      if (e.key !== "Enter" && e.key !== " " && e.key !== "Spacebar") return;
-      e.preventDefault();
-      e.stopPropagation();
-      el.click();
-    });
-  }
-};
-
-// =======================================================================
-// 弹窗栈：Escape 关闭 + 焦点归还 + Tab 焦点陷阱
-// =======================================================================
-//
-// ## 为什么需要它
-//
-// 改版前 7 个弹窗**全部**只能靠"点遮罩空白处"或"点右上角 ×"关闭。
-// 对鼠标用户没问题, 对键盘用户是两条死路：
-//
-//   1. **Escape 无效**。焦点在弹窗内某处时按 Esc 什么都没发生,
-//      而遮罩的 `@click.self` 要求鼠标落在遮罩**自己**身上 ——
-//      Tab 导航永远到不了那里, 于是键盘用户可能被关在里面。
-//   2. **焦点会跑到弹窗后面**。Tab 走完弹窗里的按钮后继续往后,
-//      焦点落回被遮住的侧栏/工作区, 用户看着"弹窗还在, 但我操作的
-//      是背后的界面"。屏幕阅读器用户还会因为焦点落在
-//      `aria-hidden` 之外而彻底失去上下文。
-//
-// ## 为什么是"栈"而不是每个弹窗各写一遍
-//
-// 这 7 个弹窗可以**叠加**(配对框里再弹审批框), 每层各自监听
-// Escape 会一次关掉全部 —— 用户以为关掉了最上面那个, 结果
-// 底下的配对框也跟着消失了, 正在填的 6 位码全丢。
-// 栈保证"只关最上面那层", 这才是用户按下 Escape 时的预期。
-//
-// ## 为什么 Tab 循环要包成环
-//
-// 弹窗是模态的: 焦点既不能跑到它外面(见上), 也不能在它里面
-// 转圈丢失。首尾相接的环是标准做法 —— 也正好是原生 `<dialog>`
-// 的行为, 这里手写是因为要跨多个自定义遮罩容器统一处理。
-
-/** 当前打开的弹窗, 从底到顶; 顶层是最后一项。 */
-const modalStack = ref<HTMLElement[]>([]);
-
-/**
- * 打开弹窗前聚焦的那个元素 —— 关掉后要还回去。
- *
- * 少了这一句, 键盘用户关掉弹窗后焦点掉回 `<body>`, 下一次 Tab
- * 又得从页面第一个控件重新走一遍 —— 配对框连开三次就得按几十下
- * Tab 才能回到刚才的位置。原生 `<dialog>` 关闭时也这么做。
- */
-let lastDialogOpener: HTMLElement | null = null;
-
-/**
- * 弹窗打开后把焦点移进去。
- *
- * 优先找 `[autofocus]`(Vue 渲染后浏览器才会处理它), 找不到就取
- * 第一个可聚焦控件。这样键盘用户打开弹窗时焦点已经在里面,
- * 可以直接输入 —— 配对框的 6 位码、IP 输入框都依赖这一点。
- *
- * 找不到可聚焦元素(比如"正在探测…"的瞬时态)就退回到弹窗容器本身:
- * 至少焦点进来了, 不会留在背后的界面上。
- */
-function focusFirstInDialog(dialog: HTMLElement) {
-  const first = dialog.querySelector<HTMLElement>(
-    "[autofocus], input:not([type=hidden]):not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled]), [tabindex]:not([tabindex='-1'])"
-  );
-  (first ?? dialog).focus({ preventScroll: true });
-}
-
-/**
- * `v-modal-focus` 指令: 弹窗挂载即接管焦点, 卸载即归还栈。
- *
- * 为什么用指令而不是 `ref`:
- * 模板里同时有 6 个弹窗都标了这个标记, 而 `<script setup>` 的
- * `ref("modalEl")` 只有一个槽位 —— 后挂载的会把先挂载的顶掉,
- * 栈里只剩最后一个, 于是"只关最上层"的 Escape 逻辑会在
- * 多层叠加时关错弹窗。指令按**每个元素实例**走
- * mounted/unmounted, 天生支持任意多个。
- */
-const vModalFocus = {
-  mounted(el: HTMLElement) {
-    // 只记**第一层**的来源: 叠加弹窗关掉后应该回到最初那个按钮,
-    // 而不是回到上一层弹窗里某个刚被卸掉的元素。
-    if (modalStack.value.length === 0) {
-      lastDialogOpener = document.activeElement as HTMLElement | null;
-    }
-    modalStack.value = [...modalStack.value, el];
-    nextTick(() => focusFirstInDialog(el));
-  },
-  unmounted(el: HTMLElement) {
-    modalStack.value = modalStack.value.filter((m) => m !== el);
-    // 最后一层关掉才归还焦点: 中间层关闭时上层还开着, 此时把焦点
-    // 抢回按钮会直接把用户踢出仍然打开的弹窗。
-    if (modalStack.value.length === 0) {
-      lastDialogOpener?.focus({ preventScroll: true });
-      lastDialogOpener = null;
-    }
-  }
-};
+// 键盘可达与弹窗栈指令统一定义于 directives/a11y.ts，并在 main.ts 全局注册，
+// 供 App.vue 与拆出的独立组件（FileRow / FilePreviewModal）共享同一套焦点栈。
+void vKeyActivate;
+void vModalFocus;
 
 /** 顶层弹窗里的可聚焦元素, 按 tab 顺序排列。 */
 function focusablesIn(root: HTMLElement): HTMLElement[] {
@@ -3936,6 +3805,8 @@ const ESCAPABLE_MODALS: Array<{ ref: () => unknown; close: () => void }> = [
   { ref: () => deleteConfirmDev.value, close: () => (deleteConfirmDev.value = null) },
   { ref: () => showPathsModal.value, close: () => (showPathsModal.value = false) },
   { ref: () => showActiveTransfersModal.value, close: () => (showActiveTransfersModal.value = false) },
+  { ref: () => filePreviewState.value, close: () => closeFilePreview() },
+  { ref: () => destConflictDialog.value, close: () => resolveDestConflict("cancel") },
   { ref: () => codePrompt.value, close: () => cancelCodePrompt() }
 ];
 
@@ -3956,6 +3827,37 @@ function handleDialogKeydown(e: KeyboardEvent) {
     }
   }
 
+  // 双栏穿梭快捷键（FS-08）：仅作用于当前焦点栏，绝不抢输入框或弹窗快捷键
+  if (currentTab.value === "shuttle" && modalStack.value.length === 0) {
+    const activeEl = document.activeElement as HTMLElement | null;
+    const tag = activeEl?.tagName;
+    const isEditable =
+      tag === "INPUT" ||
+      tag === "TEXTAREA" ||
+      tag === "SELECT" ||
+      !!activeEl?.isContentEditable;
+    if (!isEditable) {
+      const pane = activeShuttlePane.value;
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "a") {
+        e.preventDefault();
+        selectAllPane(pane);
+        return;
+      }
+      if (e.key === "Backspace" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        if (pane === "local") goLocalParent();
+        else goRemoteParent();
+        return;
+      }
+      if (e.key === "F5") {
+        e.preventDefault();
+        if (pane === "local") void loadLocalFiles();
+        else void loadRemoteFiles();
+        return;
+      }
+    }
+  }
+
   // Escape: 只关最上面那个可关的弹窗, 而不是全部
   if (e.key === "Escape") {
     for (let i = ESCAPABLE_MODALS.length - 1; i >= 0; i--) {
@@ -3964,6 +3866,14 @@ function handleDialogKeydown(e: KeyboardEvent) {
         e.preventDefault();
         ESCAPABLE_MODALS[i].close();
         return;
+      }
+    }
+    // 无弹窗时在穿梭页按 Esc 清空当前焦点栏选择（不抢输入框）
+    if (currentTab.value === "shuttle") {
+      const activeEl = document.activeElement as HTMLElement | null;
+      const tag = activeEl?.tagName;
+      if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") {
+        clearSelectionPane(activeShuttlePane.value);
       }
     }
     return;
@@ -4027,11 +3937,14 @@ function handleWindowClickForDropdowns(e: MouseEvent) {
 onMounted(() => {
   window.addEventListener("keydown", handleDialogKeydown, true);
   window.addEventListener("click", handleWindowClickForDropdowns, true);
+  window.addEventListener("resize", syncSidebarForViewport);
+  syncSidebarForViewport();
 });
 
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", handleDialogKeydown, true);
   window.removeEventListener("click", handleWindowClickForDropdowns, true);
+  window.removeEventListener("resize", syncSidebarForViewport);
   document.body.style.overflow = "";
 });
 
@@ -4312,12 +4225,13 @@ async function loadLocalFiles(subPath?: string) {
     localLoadMorePending = false;
     // "加载更多"要追加而不是替换 —— 替换会把用户已选中的文件清掉
     if (append) {
-      const seen = new Set(localDiskFiles.value.map((f) => `${f.name}/${f.modified}`));
+      const seen = new Set(localDiskFiles.value.map((f) => f.name));
       for (const f of listing.files) {
-        if (!seen.has(`${f.name}/${f.modified}`)) localDiskFiles.value.push(f);
+        if (!seen.has(f.name)) localDiskFiles.value.push(f);
       }
     } else {
       localDiskFiles.value = listing.files;
+      localPaneControls.resetView();
     }
     localPath.value = listing.current_path;
     localParentPath.value = listing.parent_path;
@@ -4335,7 +4249,10 @@ async function loadLocalFiles(subPath?: string) {
         ? `共 ${listing.total} 项，已显示 ${localDiskFiles.value.length} 项`
         : "";
     // 换目录后原有选择不再有意义, 全部清掉（"加载更多"是同一目录, 不能清）
-    if (!append) selectedLocalNames.value.clear();
+    if (!append) {
+      selectedLocalNames.value.clear();
+      shuttleBookmarks.recordRecent(localVolume.value, listing.current_path);
+    }
   } catch (e) {
     localLoadMorePending = false;
     localDiskFiles.value = [];
@@ -4465,7 +4382,7 @@ const remoteDropdownOpen = ref(false);
 
 const localCurrentLabel = computed(() => {
   const tok = localRootToken.value;
-  if (!tok) return receiveRootLabel.value || "收件目录";
+  if (!tok) return "收件箱";
   if (tok.startsWith(PLACE_PREFIX)) {
     const key = tok.slice(PLACE_PREFIX.length);
     return localPlaces.value.find((p) => p.key === key)?.label || key;
@@ -4480,7 +4397,7 @@ const localCurrentLabel = computed(() => {
 
 const remoteCurrentLabel = computed(() => {
   const tok = remoteRootToken.value;
-  if (!tok) return "收件目录";
+  if (!tok) return "收件箱";
   if (tok.startsWith(PLACE_PREFIX)) {
     const key = tok.slice(PLACE_PREFIX.length);
     return remotePlaces.value.find((p) => p.key === key)?.label || key;
@@ -4545,6 +4462,45 @@ const localCrumbs = computed(() => {
   ];
 });
 
+/**
+ * 地址栏可见面包屑：左侧下拉已经展示了当前卷/位置名称时，避免重复印出长卷名，
+ * 子目录优先把空间留给末级目录。
+ */
+function buildVisibleCrumbs(
+  crumbs: Array<{ label: string; path: string }>,
+  hasRootDropdown: boolean,
+  dropdownLabel: string
+): Array<{ label: string; path: string }> {
+  if (!hasRootDropdown || crumbs.length === 0) return crumbs;
+  if (crumbs.length === 1) {
+    return [{ label: "根目录", path: crumbs[0].path }];
+  }
+  const firstMatchesDropdown = crumbs[0].label === dropdownLabel;
+  const trimmed = firstMatchesDropdown ? crumbs.slice(1) : crumbs;
+  if (trimmed.length <= 2) return trimmed;
+  return [
+    { label: "…", path: trimmed[trimmed.length - 3].path },
+    trimmed[trimmed.length - 2],
+    trimmed[trimmed.length - 1],
+  ];
+}
+
+const localVisibleCrumbs = computed(() =>
+  buildVisibleCrumbs(
+    localCrumbs.value,
+    localVolumes.value.length > 0 || localPlaces.value.length > 0,
+    localCurrentLabel.value
+  )
+);
+
+const remoteVisibleCrumbs = computed(() =>
+  buildVisibleCrumbs(
+    remoteCrumbs.value,
+    remoteVolumes.value.length > 0 || remotePlaces.value.length > 0,
+    remoteCurrentLabel.value
+  )
+);
+
 /** 本机地址栏的完整路径展示（`D:\项目\2026`） */
 const localAddressDisplay = computed(() => {
   if (localVolume.value) {
@@ -4552,8 +4508,8 @@ const localAddressDisplay = computed(() => {
     return `${localVolume.value}${rest}`;
   }
   return localPath.value
-    ? `收件目录\\${localPath.value.replace(/\//g, "\\")}`
-    : "收件目录";
+    ? `收件箱\\${localPath.value.replace(/\//g, "\\")}`
+    : `收件箱（${localInfo.receive_dir || "默认目录"}）`;
 });
 
 /**
@@ -4639,12 +4595,13 @@ async function loadRemoteFiles(subPath?: string) {
     remoteGrantCode.value = "";
     // "加载更多"要追加而不是替换 —— 替换会把用户已选中的文件清掉
     if (append) {
-      const seen = new Set(remoteDiskFiles.value.map((f) => `${f.name}/${f.modified}`));
+      const seen = new Set(remoteDiskFiles.value.map((f) => f.name));
       for (const f of listing.files) {
-        if (!seen.has(`${f.name}/${f.modified}`)) remoteDiskFiles.value.push(f);
+        if (!seen.has(f.name)) remoteDiskFiles.value.push(f);
       }
     } else {
       remoteDiskFiles.value = listing.files;
+      remotePaneControls.resetView();
     }
     remotePath.value = listing.currentPath;
     remoteParentPath.value = listing.parentPath;
@@ -4688,7 +4645,14 @@ async function loadRemoteFiles(subPath?: string) {
     }
     // 换目录后原有选择不再有意义, 全部清掉
     // （"加载更多"是同一目录，不能清）
-    if (!append) selectedRemoteNames.value.clear();
+    if (!append) {
+      selectedRemoteNames.value.clear();
+      shuttleBookmarks.recordRecent(
+        listing.volumeMode ? listing.volume : "",
+        listing.currentPath,
+        deviceId
+      );
+    }
   } catch (e) {
     if (store.selectedDeviceId !== deviceId) return;
     remoteLoadMorePending = false;
@@ -4751,7 +4715,7 @@ const remoteCrumbs = computed(() => {
   const segs = remotePath.value ? remotePath.value.split("/").filter(Boolean) : [];
   const rootLabel = remoteVolumeMode.value
     ? remoteVolumes.value.find((v) => v.id === remoteVolume.value)?.label ?? remoteVolume.value
-    : "落盘目录";
+    : "收件箱";
   return [
     { label: rootLabel, path: "" },
     ...segs.map((s, i) => ({ label: s, path: segs.slice(0, i + 1).join("/") })),
@@ -4765,7 +4729,7 @@ const remoteAddressDisplay = computed(() => {
     const rest = remotePath.value ? `\\${remotePath.value.replace(/\//g, "\\")}` : "\\";
     return `${vol}${rest}`;
   }
-  return remotePath.value ? `收件目录\\${remotePath.value.replace(/\//g, "\\")}` : "收件目录";
+  return remotePath.value ? `收件箱\\${remotePath.value.replace(/\//g, "\\")}` : "收件箱";
 });
 
 /** 卷剩余空间的人类可读格式（地址栏下拉用） */
@@ -5238,8 +5202,8 @@ function handleTransferProgress(p: TransferProgress) {
       if (runningCount.value === 0) {
         clearTransferWatchdog();
         loadTransferHistory();
-        if (p.direction === "Receive") {
-          loadLocalFiles();
+        if (p.direction === "Receive" && !localVolumeMode.value) {
+          loadLocalFiles(localPath.value);
         }
       }
     }, lingerMs);
@@ -5379,7 +5343,41 @@ watch(
   { flush: "sync" }
 );
 
-function pushStaged(paths: string[], expanded?: RootExpansion[]) {
+type DestConflictChoice = "replace_list" | "use_new" | "keep_current" | "cancel";
+
+const destConflictDialog = ref<{
+  currentDest: string;
+  nextDest: string;
+  currentCount: number;
+  nextCount: number;
+  resolve: (choice: DestConflictChoice) => void;
+} | null>(null);
+
+function askStagedDestConflict(
+  currentDest: string,
+  nextDest: string,
+  currentCount: number,
+  nextCount: number
+): Promise<DestConflictChoice> {
+  return new Promise((resolve) => {
+    destConflictDialog.value = {
+      currentDest,
+      nextDest,
+      currentCount,
+      nextCount,
+      resolve,
+    };
+  });
+}
+
+function resolveDestConflict(choice: DestConflictChoice) {
+  const dlg = destConflictDialog.value;
+  if (!dlg) return;
+  destConflictDialog.value = null;
+  dlg.resolve(choice);
+}
+
+function pushStaged(paths: string[], expanded?: RootExpansion[]): number {
   const fresh: string[] = [];
   for (const p of paths) {
     if (!p) continue;
@@ -5388,23 +5386,13 @@ function pushStaged(paths: string[], expanded?: RootExpansion[]) {
   }
   if (fresh.length === 0) {
     showToast("这些文件已在待发清单中", true);
-    return;
+    return 0;
   }
 
-  // 清单里所有项**共用一个落点**（见 `pendingDestSubPath`）。
-  // 往一个**空**清单里加东西 = 换了一批，而调用方未必知道落点
-  // （拖进窗口、剪贴板这两条路都是收件根）。这时先把落点清成默认值，
-  // 免得沿用上一个已经不在清单里的批次的落点。
-  // 往已有清单里追加 = 还是那一批，保留原落点 ——
-  // 新旧混在同一个清单里，没有"这次"与"那批"可分。
-  // （清单被清空的那一半由上面的 watch 兜住，这里只管"换批"。）
   const wasEmpty = stagedFiles.value.length === 0;
 
   for (const p of fresh) {
     const name = p.split(/[\\/]/).filter(Boolean).pop() || p;
-    // 优先用**预览给出的按根统计**：目录的真实文件数与字节数在这里就有，
-    // 不必等 refreshStagedSizes —— 那一趟量的是**目录项自身**的大小，
-    // 对文件夹毫无意义（NTFS 恒为 4.0 KB 左右）。
     const exp = expanded?.find((e) => e.path === p);
     stagedFiles.value.push(
       exp
@@ -5422,11 +5410,64 @@ function pushStaged(paths: string[], expanded?: RootExpansion[]) {
   }
   if (wasEmpty) pendingDestSubPath.value = "";
   showToast(`已添加 ${fresh.length} 个待发文件`);
-  // 只对"没有预览统计"的那些去补大小 —— 目录的补了也是错的，
-  // 覆盖掉真值反而更糟。
   if (fresh.some((p) => !expanded?.some((e) => e.path === p))) {
     void refreshStagedSizes();
   }
+  return fresh.length;
+}
+
+/**
+ * 带目的地冲突保护的入待发清单入口（FS-06）。
+ *
+ * - 重复添加或无新增项时绝不修改原落点；
+ * - 清单已有不同保存位置的批次时，先由用户决定处理方式，绝不静默覆盖。
+ */
+async function stagePathsWithDest(
+  paths: string[],
+  targetDestSubPath = "",
+  expanded?: RootExpansion[]
+): Promise<{ addedCount: number; effectiveDestSubPath: string; cancelled: boolean }> {
+  const normTarget = (targetDestSubPath || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  const normCurrent = (pendingDestSubPath.value || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+
+  const fresh = paths.filter((p) => p && !stagedFiles.value.some((f) => f.path === p));
+  if (fresh.length === 0) {
+    showToast("这些文件已在待发清单中", true);
+    return { addedCount: 0, effectiveDestSubPath: normCurrent, cancelled: false };
+  }
+
+  const wasEmpty = stagedFiles.value.length === 0;
+  let effectiveDest = normTarget;
+
+  if (!wasEmpty && normCurrent !== normTarget) {
+    const choice = await askStagedDestConflict(
+      normCurrent,
+      normTarget,
+      stagedFiles.value.length,
+      fresh.length
+    );
+    if (choice === "cancel") {
+      return { addedCount: 0, effectiveDestSubPath: normCurrent, cancelled: true };
+    }
+    if (choice === "replace_list") {
+      clearStaged();
+      effectiveDest = normTarget;
+    } else if (choice === "use_new") {
+      effectiveDest = normTarget;
+    } else {
+      effectiveDest = normCurrent;
+    }
+  }
+
+  const addedCount = pushStaged(paths, expanded);
+  if (addedCount > 0) {
+    pendingDestSubPath.value = effectiveDest;
+  }
+  return {
+    addedCount,
+    effectiveDestSubPath: pendingDestSubPath.value,
+    cancelled: false,
+  };
 }
 
 /** 异步补齐待发清单里的真实文件大小 */
@@ -5479,7 +5520,7 @@ async function pickFilesToSend() {
   try {
     const paths = await FeisuoBridge.pickFilesForSend();
     if (paths.length === 0) return;
-    pushStaged(paths);
+    await stagePathsWithDest(paths, "");
   } catch (e) {
     showToast(FeisuoBridge.describeError(e, "打开文件选择框失败"), true);
   }
@@ -5618,15 +5659,13 @@ async function onDeviceDrop(e: DragEvent, dev: DeviceRosterEntry) {
     return;
   }
   if (preview.hasDirectory) {
-    // 进清单由用户点「发送」，并**指明发给谁** —— 拖到卡片就是一个明确的
-    // 目标设备，清单上的「发送」默认发给当前选中设备，两者不同时要说明，
-    // 否则用户点下去发给了另一台机器。
-    await previewAndStage(files, preview);
-    showToast(
-      `已加入待发清单（${preview.fileCount} 个文件）。` +
-        `在清单点「发送」即发给 ${dev.device_name}`,
-      true
-    );
+    const staged = await previewAndStage(files, preview, "drop", "");
+    if (staged.addedCount > 0) {
+      showToast(
+        `已加入待发清单（${preview.fileCount} 个文件），保存到 ${formatDestPath(staged.effectiveDestSubPath)}。` +
+          `在清单点「发送」即发给 ${dev.device_name}`
+      );
+    }
     return;
   }
   // 准入
@@ -5634,7 +5673,7 @@ async function onDeviceDrop(e: DragEvent, dev: DeviceRosterEntry) {
   if (!gate.ok || !gate.endpoint) {
     // 不可达时留在清单里：用户稍后可以在清单里重试，
     // 而拖这一个动作不该因为他暂时没配对 / 离线就白费。
-    pushStaged(files);
+    await stagePathsWithDest(files, "");
     return;
   }
   await directSendTo(dev, gate.endpoint, files);
@@ -5822,13 +5861,14 @@ function abortedSend(outcome: import("./api/feisuoBridge").SendOutcome, deviceId
 function showSendResult(
   deviceName: string,
   selectedCount: number,
-  outcome: import("./api/feisuoBridge").SendOutcome
+  outcome: import("./api/feisuoBridge").SendOutcome,
+  extraNote = ""
 ) {
   const sent = outcome.expandedFiles > 0 ? outcome.expandedFiles : selectedCount;
   const isFolder = sent !== selectedCount;
   const head = isFolder
-    ? `已发送 ${sent} 个文件（来自 ${selectedCount} 个选中项）到 ${deviceName}`
-    : `已发送 ${sent} 个文件到 ${deviceName}`;
+    ? `已发送 ${sent} 个文件（来自 ${selectedCount} 个选中项）到 ${deviceName}${extraNote}`
+    : `已发送 ${sent} 个文件到 ${deviceName}${extraNote}`;
 
   const notes: string[] = [];
   if (outcome.skipped > 0) {
@@ -5976,35 +6016,23 @@ async function onShuttlePaneDrop(e: DragEvent, side: "local" | "remote") {
   }
 
   if (drag.side === "local") {
-    // 左 → 右：发送到对方**当前地址栏目录**
+    // 左 → 右：发送到对方**当前地址栏目录**（仅处理本次拖拽快照，不误清其余勾选）
     const base = localBrowseBase();
     const sep = base.includes("\\") ? "\\" : "/";
     const paths = drag.names.map((rel) => base + sep + rel.split("/").join(sep));
-    await sendPathsIntoRemote(paths);
+    await sendPathsIntoRemote(paths, drag.names);
   } else {
-    // 右 → 左：取回到**本机当前地址栏目录**
-    const devId = store.selectedDeviceId;
-    const saved = new Set(selectedRemoteNames.value);
-    selectedRemoteNames.value = new Set(drag.names);
-    try {
-      await shuttleFetch();
-    } finally {
-      // 取回期间换了设备：saved 是上一台的选中，不能盖到这一台上。
-      if (store.selectedDeviceId !== devId) return;
-      if (selectedRemoteNames.value.size > 0) selectedRemoteNames.value = saved;
-    }
+    // 右 → 左：直接传入本次拖拽的条目快照，不借用也不覆写整栏选择集合
+    await shuttleFetch(drag.names);
   }
 }
 
 /** 把本机一批路径发送到对方当前目录（穿梭发送的共用实现） */
-async function sendPathsIntoRemote(paths: string[]) {
-  // ---- 与「拖进窗口」同一套分派：文件直发，文件夹要确认（§5.1）----
-  //
-  // ⚠️ 早先这里**直接** sendFiles，跳过了目录判定，于是把左栏里的
-  // **文件夹**拖到右栏会绕过"文件夹要先看一眼"这条规则 ——
-  // 而那条规则正是为了保护用户不误发整个项目目录。
-  // 更糟的是它还**根本不报错**：预览展开发生在后端读文件时，
-  // 用户看到的是"发送成功 0 个文件"。
+async function sendPathsIntoRemote(paths: string[], sourceKeys?: string[]) {
+  const startLocalVolume = localVolume.value;
+  const startLocalPath = localPath.value;
+  const handledKeys = new Set(sourceKeys ?? []);
+
   let preview: Awaited<ReturnType<typeof FeisuoBridge.previewSendPaths>>;
   try {
     preview = await FeisuoBridge.previewSendPaths(paths);
@@ -6018,17 +6046,13 @@ async function sendPathsIntoRemote(paths: string[]) {
     return;
   }
   if (preview.hasDirectory) {
-    // 确认走待发清单那条路。**落点必须一起带过去** ——
-    // 早先这里只 pushStaged，于是用户点「发送」时文件落到对方收件根，
-    // 而他拖的时候明明停在对方地址栏的某个子目录里。
-    await previewAndStage(paths, preview);
-    // 放在 pushStaged **之后**：`pushStaged` 在"加入空清单"时会清空落点
-    // （那一批换了），先设后清就等于自己把自己抹掉。
-    pendingDestSubPath.value = dest.path;
+    // 确认走待发清单那条路，统一经由目的地冲突校验，避免覆盖已有批次落点
+    const staged = await previewAndStage(paths, preview, "drop", dest.path);
+    if (staged.cancelled || staged.addedCount === 0) return;
     showToast(
-      `落点：${dest.fallback ? "对方收件目录" : "对方/" + (dest.path || "收件目录")}` +
-        "，在待发清单点「发送」即落到这里",
-      true
+      `已加入待发清单（${preview.fileCount} 个文件），保存到 ${formatDestPath(staged.effectiveDestSubPath)}` +
+        (dest.fallback ? "（浏览对方磁盘时仅写入收件箱）" : "") +
+        "，在待发清单点「发送」即发往此处"
     );
     return;
   }
@@ -6038,29 +6062,12 @@ async function sendPathsIntoRemote(paths: string[]) {
     showToast("请先在左侧选择目标设备", true);
     return;
   }
-  // 与「拖到设备卡片」「拖进窗口」共用同一份准入检查。
-  // 这里原本只有 `targetEndpoint` 判空，缺 trust_level / presence ——
-  // 于是对一台未配对的设备点「发送到对方」，用户看到的是协议层的
-  // 「未配对」而不是「点右侧的配对按钮」。
   const gate = await canDirectSendTo(dev);
   if (!gate.ok || !gate.endpoint) return;
-  if (dest.fallback) {
-    showToast(
-      "右栏正在浏览对方的真实磁盘，文件只能落在对方收件目录内。" +
-        "本次落到收件根目录（在右栏切到「收件目录」即可直接落到地址栏所在的那一层）",
-      true
-    );
-  }
+  const fallbackNote = dest.fallback
+    ? `（正在浏览对方磁盘，本次保存到对方${formatDestPath("")}）`
+    : "";
   try {
-    // 用 **gate.endpoint**（刚探测过的那个），不是 `targetEndpoint`。
-    // 两者可能不是同一个地址：UI 的端点来自信标与端点表，探测是当场
-    // TCP connect 出来的。一台同时有 ZeroTier 与局域网地址的机器上，
-    // "探测通了覆盖网、却发往局域网"是真实可能的 —— 于是可达性检查
-    // 检的是一个地址、实际发的是另一个，检查就白做了。
-    //
-    // ⚠️ 落点 `dest.path` 必须在**每一轮**都带上，包括匹配码重试。
-    // 带落点的发送与不带落点的发送，接收端 `compute_resume_key` 算出
-    // 不同的 `transfer_id` —— 少带一次就等于换了另一笔传输，断点续传会失效。
     const outcome = await FeisuoBridge.sendFiles(
       dev.device_id,
       gate.endpoint.ip,
@@ -6075,18 +6082,30 @@ async function sendPathsIntoRemote(paths: string[]) {
       const retried = await promptGrantCodeAndRetry(
         dev, gate.endpoint, paths, outcome.message, dest.path
       );
-      if (retried) selectedLocalNames.value.clear();
+      if (retried) {
+        removeHandledLocalSelection(handledKeys, startLocalVolume, startLocalPath);
+        if (
+          !dest.fallback &&
+          store.selectedDeviceId === dev.device_id &&
+          !remoteVolumeMode.value &&
+          remotePath.value === dest.path
+        ) {
+          void loadRemoteFiles(dest.path);
+        }
+      }
       return;
     }
-    showSendResult(dev.device_name, paths.length, outcome);
-    // 刷新的是发送时那一台的目录。传输期间换了设备，
-    // 这个子路径属于上一台，不能拿去打开现在选中的那一台。
-    if (!dest.fallback && store.selectedDeviceId === dev.device_id) {
+    showSendResult(dev.device_name, paths.length, outcome, fallbackNote);
+    // 仅当用户仍停留在目标设备与同一收件箱目录时才刷新，覆盖根目录与子目录，且不强行跳走用户新打开的目录
+    if (
+      !dest.fallback &&
+      store.selectedDeviceId === dev.device_id &&
+      !remoteVolumeMode.value &&
+      remotePath.value === dest.path
+    ) {
       void loadRemoteFiles(dest.path);
     }
-    // 穿梭按钮与拖拽都经由这里，所以左栏选中也在这里清。
-    // 放在函数末尾而不是调用方：两个调用方都会漏掉其中一个。
-    selectedLocalNames.value.clear();
+    removeHandledLocalSelection(handledKeys, startLocalVolume, startLocalPath);
   } catch (e) {
     const undone = undoneTransferIds.delete(dev.device_id);
     settleTransfersForDevice(dev.device_id, isLocalAbort(e) ? "cancelled" : "failed");
@@ -6100,23 +6119,15 @@ async function sendPathsIntoRemote(paths: string[]) {
   }
 }
 
-async function pullRemoteDir(dirName: string) {
-  const key = remotePath.value ? `${remotePath.value}/${dirName}` : dirName;
-  const devId = store.selectedDeviceId;
-  // 目录**不进** selectedRemoteNames：那里的每一项都会被当作"要取回的文件"，
-  // 而展开发生在**对端**。这里只在调用期间借用它。
-  const saved = new Set(selectedRemoteNames.value);
-  selectedRemoteNames.value = new Set([key]);
-  try {
-    await shuttleFetch();
-  } finally {
-    // 取回期间换了设备：saved 是上一台的选中。这时再写回去，
-    // 会把这一台刚选中的文件换成上一台的路径。
-    if (store.selectedDeviceId !== devId) return;
-    // 失败时保留原选中项，用户改一下就能重试
-    if (selectedRemoteNames.value.size === 1) {
-      selectedRemoteNames.value = saved;
-    }
+function removeHandledLocalSelection(
+  handledKeys: Set<string>,
+  startVolume: string,
+  startPath: string
+) {
+  if (handledKeys.size === 0) return;
+  if (localVolume.value !== startVolume || localPath.value !== startPath) return;
+  for (const key of handledKeys) {
+    selectedLocalNames.value.delete(key);
   }
 }
 
@@ -6522,17 +6533,18 @@ async function routeDroppedPathsToDevice(paths: string[], dev: DeviceRosterEntry
     return;
   }
   if (preview.hasDirectory) {
-    await previewAndStage(paths, preview);
-    showToast(
-      `已加入待发清单（${preview.fileCount} 个文件）。` +
-        `在清单点「发送」即发给 ${dev.device_name}`,
-      true
-    );
+    const staged = await previewAndStage(paths, preview, "drop", "");
+    if (staged.addedCount > 0) {
+      showToast(
+        `已加入待发清单（${preview.fileCount} 个文件），保存到 ${formatDestPath(staged.effectiveDestSubPath)}。` +
+          `在清单点「发送」即发给 ${dev.device_name}`
+      );
+    }
     return;
   }
   const gate = await canDirectSendTo(dev);
   if (!gate.ok || !gate.endpoint) {
-    pushStaged(paths);
+    await stagePathsWithDest(paths, "");
     return;
   }
   await directSendTo(dev, gate.endpoint, paths);
@@ -6655,7 +6667,7 @@ async function routeDroppedPaths(paths: string[], origin: PathOrigin = "drop") {
 
   // ---- 有目录：展开预览后入待发清单（要确认的那一类）----
   if (preview.hasDirectory) {
-    await previewAndStage(paths, preview, origin);
+    await previewAndStage(paths, preview, origin, "");
     return;
   }
 
@@ -6663,16 +6675,15 @@ async function routeDroppedPaths(paths: string[], origin: PathOrigin = "drop") {
   const dev = store.selectedDevice;
   if (!dev) {
     // 没有目标就没有"直发"可言，进清单等用户选设备。
-    pushStaged(paths);
-    showToast(`已加入待发清单（${preview.fileCount} 个文件）：请先在左侧选择目标设备`);
+    const staged = await stagePathsWithDest(paths, "");
+    if (!staged.cancelled && staged.addedCount > 0) {
+      showToast(`已加入待发清单（${preview.fileCount} 个文件）：请先在左侧选择目标设备`);
+    }
     return;
   }
-  // 准入检查与「拖到设备卡片」**共用同一个函数**（`canDirectSendTo`）。
-  // 不可达时把文件留在清单里 —— 用户稍后可以在清单里重试，
-  // 而拖进窗口这个动作不该因为他暂时没配对 / 对方离线就白费。
   const gate = await canDirectSendTo(dev);
   if (!gate.ok || !gate.endpoint) {
-    pushStaged(paths);
+    await stagePathsWithDest(paths, "");
     return;
   }
   await directSendTo(dev, gate.endpoint, paths);
@@ -6686,10 +6697,9 @@ async function routeDroppedPaths(paths: string[], origin: PathOrigin = "drop") {
 async function previewAndStage(
   paths: string[],
   preview: Awaited<ReturnType<typeof FeisuoBridge.previewSendPaths>>,
-  origin: PathOrigin = "drop"
-) {
-  // 把跳过的项**说出来**。这是"用户拖了 3000 个文件只收到 20 个"的
-  // 唯一解释来源 —— 静默跳过会让人以为是传输丢数据。
+  origin: PathOrigin = "drop",
+  targetDestSubPath = ""
+): Promise<{ addedCount: number; effectiveDestSubPath: string; cancelled: boolean }> {
   const parts: string[] = [];
   if (preview.symlinksSkipped > 0) {
     parts.push(`${preview.symlinksSkipped} 个符号链接（不跟随，避免传出去指向别处）`);
@@ -6699,21 +6709,20 @@ async function previewAndStage(
   }
   if (preview.limitHit) parts.push(preview.limitHit);
   const skippedNote = parts.length > 0 ? `；跳过 ${parts.join("、")}` : "";
-  // 把按根统计一起传进去：清单要显示真实的文件数与字节数，
-  // 而不是目录项自己的 4.0 KB。
-  pushStaged(paths, preview.expanded);
-  // 确认这一类**必须说清为什么**：用户抱怨的就是"凭什么还要确认"。
-  // 答案要出现在提示里 —— "因为里面有目录，展开成了 N 个文件"，
-  // 而不是让他猜。
-  // ⚠️ 第二个参数是"是否报错"，这里**不能**传 true。
-  // 早先传了 true，于是「已展开为 7 个文件」这种纯说明被渲染成红色错误条 ——
-  // 用户刚拖完一个正常文件夹就被告知出错了，而实际上什么都没坏。
-  // 红色的含义必须是"有事发生了"，而这件事恰恰是预期内的。
+  // 缓存预览得到的目录真实统计，供 FS-09 选择汇总复用（不额外扫盘）
+  if (preview.expanded) {
+    cacheDirPreviewStats(preview.expanded);
+  }
+  const staged = await stagePathsWithDest(paths, targetDestSubPath, preview.expanded);
+  if (staged.cancelled || staged.addedCount === 0) {
+    return staged;
+  }
   showToast(
     `${origin === "input" ? "输入的路径含目录" : "拖入的内容含目录"}，已展开为 ${preview.fileCount} 个文件` +
-      `（${formatBytes(preview.totalBytes)}）${skippedNote}。` +
+      `（${formatBytes(preview.totalBytes)}）${skippedNote}，保存到 ${formatDestPath(staged.effectiveDestSubPath)}。` +
       `确认后在待发清单点「发送」`
   );
+  return staged;
 }
 
 /**
@@ -6741,22 +6750,17 @@ async function handleSendClipboard() {
         showToast(content.reason, true);
         clipboardPreview.value = null;
         return;
-      case "files":
-        // 早先这里写"将直接发送原文件"，而实际执行的是 `pushStaged` ——
-        // 用户看到"直接发送"，点了「发送文件」按钮发现还要再点一次发送，
-        // 只能理解为界面坏了。文案与行为不符是比缺文案更糟的。
-        //
-        // 而且**这里本来就不该直发**：剪贴板里的东西用户自己不一定知道
-        // 是什么（从密码管理器、聊天窗口复制的都可能是敏感内容），
-        // 所以"剪贴板内容要过一道确认"是有理由的，与"拖进来的文件直发"
-        // 并不矛盾。
-        pushStaged(content.paths);
+      case "files": {
         clipboardPreview.value = null;
-        showToast(
-          `剪贴板里有 ${content.paths.length} 个文件，已加入待发清单。` +
-            "剪贴板内容需要你确认后再发，避免复制到的东西被误传"
-        );
+        const staged = await stagePathsWithDest(content.paths, "");
+        if (!staged.cancelled && staged.addedCount > 0) {
+          showToast(
+            `剪贴板里有 ${content.paths.length} 个文件，已加入待发清单（保存到 ${formatDestPath(staged.effectiveDestSubPath)}）。` +
+              "剪贴板内容需要你确认后再发，避免复制到的东西被误传"
+          );
+        }
         return;
+      }
       case "image":
       case "text":
         // 默认弹预览（D5），用户点「加入待发」才落盘
@@ -6772,16 +6776,27 @@ async function handleSendClipboard() {
 async function confirmClipboardPreview() {
   const content = clipboardPreview.value;
   if (!content || (content.kind !== "image" && content.kind !== "text")) return;
+  const normCurrent = (pendingDestSubPath.value || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  let effectiveDest = "";
+  if (stagedFiles.value.length > 0 && normCurrent !== "") {
+    const choice = await askStagedDestConflict(normCurrent, "", stagedFiles.value.length, 1);
+    if (choice === "cancel") return;
+    if (choice === "replace_list") {
+      clearStaged();
+      effectiveDest = "";
+    } else if (choice === "use_new") {
+      effectiveDest = "";
+    } else {
+      effectiveDest = normCurrent;
+    }
+  }
   try {
     const paths = await FeisuoBridge.stageClipboardPayload();
     if (paths.length === 0) {
       showToast("暂存剪贴板内容失败", true);
       return;
     }
-    const name =
-      content.kind === "image"
-        ? content.file_name
-        : content.file_name;
+    const name = content.file_name;
     stagedFiles.value.push({
       name,
       path: paths[0],
@@ -6789,8 +6804,9 @@ async function confirmClipboardPreview() {
       sizeFormatted: formatBytes(content.size),
       temporary: true,
     });
+    pendingDestSubPath.value = effectiveDest;
     clipboardPreview.value = null;
-    showToast(`已加入待发：${name}`);
+    showToast(`已加入待发：${name}（保存到 ${formatDestPath(effectiveDest)}）`);
   } catch (e) {
     showToast(FeisuoBridge.describeError(e, "暂存剪贴板内容失败"), true);
   }
@@ -6867,142 +6883,343 @@ async function startSendTransfer() {
 }
 
 // =======================================================================
-// 双栏穿梭
+// 双栏穿梭：搜索、排序、批量选择与容量汇总（FS-07 / FS-08 / FS-09）
 // =======================================================================
-function toggleLocalSelection(item: DiskFileInfo) {
-  // 文件夹现在**可以**整夹发送（§7.6）—— 后端 `expand_all` 会递归展开，
-  // 目标路径带上文件夹名，所以对端收到的结构与本机一致。
-  // 右栏（对端）仍不支持：那是"取回"，而取回一个目录需要在对端
-  // 指定落点语义，与 `dest_sub_path` 的设计冲突，暂不做。
-  const key = localEntryKey(item);
-  if (selectedLocalNames.value.has(key)) selectedLocalNames.value.delete(key);
-  else selectedLocalNames.value.add(key);
+const SORT_OPTIONS: Array<{ field: SortField; label: string }> = [
+  { field: "name", label: "名称" },
+  { field: "modified", label: "时间" },
+  { field: "size", label: "大小" },
+];
+
+const activeShuttlePane = ref<"local" | "remote">("local");
+const localDirPreviewStats = ref<Map<string, DirStatCacheEntry>>(new Map());
+
+/** 对端是否支持整夹取回（0 = 未声明能力，交由服务端兜底；非 0 时检查 FOLDER_TRANSFER 位） */
+const remoteSupportsFolderPull = computed(() => {
+  const caps = store.selectedDevice?.peer_caps ?? 0;
+  return caps === 0 || (caps & CAPS.FOLDER_TRANSFER) !== 0;
+});
+
+const localPaneControls = useShuttlePaneControls({
+  items: localDiskFiles,
+  selectedKeys: selectedLocalNames,
+  keyOf: localEntryKey,
+});
+
+const remotePaneControls = useShuttlePaneControls({
+  items: remoteDiskFiles,
+  selectedKeys: selectedRemoteNames,
+  keyOf: remoteEntryKey,
+  canSelect: (item) => !item.is_dir || remoteSupportsFolderPull.value,
+  onSelectBlocked: () => {
+    showToast("对方版本较旧，不支持整夹取回，请进入文件夹逐个选择", true);
+  },
+});
+
+const shuttleBookmarks = useShuttleBookmarks();
+const localFavorites = computed(() => shuttleBookmarks.getFavorites());
+const localRecentDirs = computed(() => shuttleBookmarks.getRecent());
+const isLocalCurrentFavorite = computed(() =>
+  shuttleBookmarks.isFavorite(localVolume.value, localPath.value)
+);
+
+const remoteFavorites = computed(() =>
+  store.selectedDeviceId ? shuttleBookmarks.getFavorites(store.selectedDeviceId) : []
+);
+const remoteRecentDirs = computed(() =>
+  store.selectedDeviceId ? shuttleBookmarks.getRecent(store.selectedDeviceId) : []
+);
+const isRemoteCurrentFavorite = computed(() =>
+  store.selectedDeviceId
+    ? shuttleBookmarks.isFavorite(
+        remoteVolumeMode.value ? remoteVolume.value : "",
+        remotePath.value,
+        store.selectedDeviceId
+      )
+    : false
+);
+
+function toggleLocalFavorite() {
+  const added = shuttleBookmarks.toggleFavorite(localVolume.value, localPath.value);
+  showToast(added ? "已收藏当前本机目录" : "已取消收藏当前目录");
 }
 
-function toggleRemoteSelection(item: RemoteFileEntry) {
-  if (item.is_dir) {
-    showToast("取回暂不支持整个文件夹；请进入文件夹后逐个选择", true);
+function toggleRemoteFavorite() {
+  if (!store.selectedDeviceId) return;
+  const added = shuttleBookmarks.toggleFavorite(
+    remoteVolumeMode.value ? remoteVolume.value : "",
+    remotePath.value,
+    store.selectedDeviceId
+  );
+  showToast(added ? "已收藏当前对方目录" : "已取消收藏当前目录");
+}
+
+function openLocalBookmark(bm: PaneBookmarkEntry) {
+  localDropdownOpen.value = false;
+  if (bm.volume && localVolumes.value.length > 0 && !localVolumes.value.some((v) => v.id === bm.volume)) {
+    showToast(`本机磁盘 ${bm.volume} 当前不可用，请检查磁盘连接或移除该收藏`, true);
     return;
   }
-  const key = remoteEntryKey(item);
-  if (selectedRemoteNames.value.has(key)) selectedRemoteNames.value.delete(key);
-  else selectedRemoteNames.value.add(key);
+  localVolume.value = bm.volume;
+  localPath.value = "";
+  localParentPath.value = null;
+  selectedLocalNames.value.clear();
+  void loadLocalFiles(bm.relPath);
+}
+
+function openRemoteBookmark(bm: PaneBookmarkEntry) {
+  remoteDropdownOpen.value = false;
+  const dev = store.selectedDevice;
+  if (!dev || dev.presence === "offline" || !targetEndpoint.value) {
+    showToast("目标设备当前离线，无法打开该目录", true);
+    return;
+  }
+  // 权限/访问范围变化防护：不强行跳入对方已关闭或不可访问的卷
+  if (bm.volume && !remoteVolumes.value.some((v) => v.id === bm.volume)) {
+    showToast(`对方当前未开放 ${bm.volume} 访问权限，请检查访问范围或移除该收藏`, true);
+    return;
+  }
+  remoteVolume.value = bm.volume;
+  remotePath.value = "";
+  remoteParentPath.value = null;
+  selectedRemoteNames.value.clear();
+  void loadRemoteFiles(bm.relPath);
+}
+
+const PREVIEWABLE_IMAGE_EXT = /\.(png|jpg|jpeg|webp|gif|bmp)$/i;
+const PREVIEWABLE_TEXT_EXT = /\.(txt|md|markdown|json|toml|yaml|yml|xml|csv|tsv|log|ini|conf|cfg|rs|ts|tsx|js|jsx|mjs|cjs|vue|css|scss|html|htm|py|sh|ps1|bat|kt|java|go|c|h|cpp|hpp|sql)$/i;
+
+function canPreviewLocalEntry(item: { name: string; is_dir: boolean }): boolean {
+  if (item.is_dir) return false;
+  const name = item.name || "";
+  if (PREVIEWABLE_IMAGE_EXT.test(name) || PREVIEWABLE_TEXT_EXT.test(name)) return true;
+  return !name.includes(".");
+}
+
+const filePreviewState = ref<
+  (import("./api/feisuoBridge").LocalFilePreview & { path: string; sizeFormatted: string }) | null
+>(null);
+const filePreviewLoading = ref(false);
+let filePreviewSeq = 0;
+
+function closeFilePreview() {
+  filePreviewSeq += 1;
+  filePreviewLoading.value = false;
+  filePreviewState.value = null;
+}
+
+async function openLocalFilePreview(item: { name: string; is_dir: boolean; size_formatted: string }) {
+  if (item.is_dir) return;
+  const base = localBrowseBase();
+  const sep = base.includes("\\") ? "\\" : "/";
+  const rel = localEntryKey(item);
+  const absPath = base + sep + rel.split("/").join(sep);
+  const seq = ++filePreviewSeq;
+  filePreviewLoading.value = true;
+  filePreviewState.value = {
+    kind: "text",
+    fileName: item.name,
+    size: 0,
+    truncated: false,
+    textContent: "",
+    imageDataUrl: null,
+    reason: null,
+    path: absPath,
+    sizeFormatted: item.size_formatted || "",
+  };
+  try {
+    const res = await FeisuoBridge.readLocalFilePreview(absPath);
+    if (seq !== filePreviewSeq) return;
+    filePreviewState.value = {
+      ...res,
+      path: absPath,
+      sizeFormatted: res.size > 0 ? formatBytes(res.size) : item.size_formatted || "",
+    };
+  } catch (e) {
+    if (seq !== filePreviewSeq) return;
+    filePreviewState.value = {
+      kind: "error",
+      fileName: item.name,
+      size: 0,
+      truncated: false,
+      textContent: null,
+      imageDataUrl: null,
+      reason: FeisuoBridge.describeError(e, "无法读取该文件进行预览"),
+      path: absPath,
+      sizeFormatted: item.size_formatted || "",
+    };
+  } finally {
+    if (seq === filePreviewSeq) {
+      filePreviewLoading.value = false;
+    }
+  }
+}
+
+function cacheDirPreviewStats(expanded: RootExpansion[]) {
+  const base = localBrowseBase().replace(/[\\/]+$/, "");
+  const next = new Map(localDirPreviewStats.value);
+  for (const exp of expanded) {
+    if (!exp.isDir) continue;
+    const normPath = exp.path.replace(/\\/g, "/");
+    const normBase = base.replace(/\\/g, "/");
+    const rel = normPath.toLowerCase().startsWith(normBase.toLowerCase() + "/")
+      ? normPath.slice(normBase.length + 1)
+      : exp.path;
+    next.set(rel, { fileCount: exp.fileCount, totalBytes: exp.totalBytes });
+  }
+  localDirPreviewStats.value = next;
+}
+
+function formatSelectionSummaryText(summary: ReturnType<typeof summarizeSelection>): string {
+  if (summary.totalCount === 0) return "";
+  const head = `已选 ${summary.totalCount} 项`;
+  if (summary.unknownDirCount === 0) {
+    return `${head} · ${formatBytes(summary.knownBytes)}`;
+  }
+  if (summary.knownBytes > 0) {
+    return `${head} · ${formatBytes(summary.knownBytes)} + ${summary.unknownDirCount} 个文件夹（待统计）`;
+  }
+  return `${head}（含文件夹，待统计）`;
+}
+
+const localSelectionSummaryText = computed(() =>
+  formatSelectionSummaryText(
+    summarizeSelection(
+      selectedLocalNames.value,
+      localDiskFiles.value,
+      localEntryKey,
+      localDirPreviewStats.value
+    )
+  )
+);
+
+const remoteSelectionSummaryText = computed(() =>
+  formatSelectionSummaryText(
+    summarizeSelection(selectedRemoteNames.value, remoteDiskFiles.value, remoteEntryKey)
+  )
+);
+
+function selectAllPane(side: "local" | "remote") {
+  if (side === "local") localPaneControls.selectAllVisible();
+  else remotePaneControls.selectAllVisible();
+}
+
+function clearSelectionPane(side: "local" | "remote") {
+  if (side === "local") localPaneControls.clearSelection();
+  else remotePaneControls.clearSelection();
 }
 
 /**
  * 对方收件目录之下的落点子目录（穿梭右栏 → 发送方向，§7.7）。
- *
- * 规则只有一条：**对方地址栏在收件目录镜像里时，才把它作为落点。**
- * 对方在浏览真实卷（C:/D:）时返回空串（落收件根），因为那属于
- * "写到收件目录之外"，是另一个决策（§2.4），不由这里顺带打开。
+ * 规则只有一条：对方地址栏在收件箱内时才作为子目录落点；浏览真实磁盘时恒落到对方收件箱根。
  */
 function remoteDestSubPath(): { path: string; fallback: boolean } {
   if (remoteVolumeMode.value) return { path: "", fallback: true };
   return { path: remotePath.value, fallback: false };
 }
 
-/** 「发送到对方」的落点，人类可读，写进按钮提示。
- *
- *  存在的理由：落点规则改成了"跟着对方地址栏走"，而**提示不跟着改**
- *  就等于这个行为对用户不可见 —— 他不会知道自己该去对方机器的哪一层
- *  找文件，于是要么找不到、要么以为没发成功。
- */
-const sendDestLabel = computed(() => {
+/** 本机收件目录之下的取回落点子目录（穿梭左栏 → 取回方向）。 */
+function localDestSubPath(): { path: string; fallback: boolean } {
+  if (localVolumeMode.value) return { path: "", fallback: true };
+  return { path: localPath.value, fallback: false };
+}
+
+/** 发送目的地信息唯一真源：按钮、拖放、底部提示栏共用。 */
+const sendDestInfo = computed(() => {
   const d = remoteDestSubPath();
-  if (d.fallback) return "的收件根目录（对方地址栏在真实磁盘上，无法指定更深的落点）";
-  return d.path ? "的 " + d.path + "/" : "的收件根目录";
+  const shortLabel = formatDestPath(d.path);
+  const fullHint = d.fallback
+    ? `当前正在浏览对方磁盘，文件仅可写入对方${shortLabel}`
+    : `发送文件将保存到对方${shortLabel}`;
+  return {
+    subPath: d.path,
+    fallback: d.fallback,
+    shortLabel,
+    fullHint,
+  };
 });
 
-/** 「取回到本机」的落点，人类可读。 */
-const fetchDestLabel = computed(() => {
-  if (localVolumeMode.value) return "的收件根目录（本机地址栏在真实磁盘上，无法指定更深的落点）";
-  return localPath.value ? "的 " + localPath.value + "/" : "的收件根目录";
+/** 取回目的地信息唯一真源：按钮、拖放、底部提示栏共用。 */
+const fetchDestInfo = computed(() => {
+  const d = localDestSubPath();
+  const shortLabel = formatDestPath(d.path);
+  const fullHint = d.fallback
+    ? `当前正在浏览本机磁盘，取回文件仅可写入本机${shortLabel}（${localInfo.receive_dir}）`
+    : `取回文件将保存到本机${shortLabel}`;
+  return {
+    subPath: d.path,
+    fallback: d.fallback,
+    shortLabel,
+    fullHint,
+  };
 });
+
+const sendDestLabel = computed(() => sendDestInfo.value.fullHint);
+const fetchDestLabel = computed(() => fetchDestInfo.value.fullHint);
 
 async function shuttleSend() {
   if (selectedLocalNames.value.size === 0) return;
-
-  // 选中项是"相对**当前浏览基准**的路径"(可含子目录), 必须拼回绝对路径。
-  //
-  // ⚠️ 基准随左栏卷下拉变化: 浏览 D 盘时基准是 `D:\`, 不是收件目录。
-  // 旧实现硬编码 `receive_dir + rel` —— 在真实卷模式下会把
-  // `D:\项目\2026\1月.csv` 拼成 `C:\Users\...\feisuo\D:\项目\...`,
-  // 一个根本不存在的路径。表现为"点了发送没反应"。
+  const sourceKeys = Array.from(selectedLocalNames.value);
   const base = localBrowseBase();
   const sep = base.includes("\\") ? "\\" : "/";
-  const paths = Array.from(selectedLocalNames.value).map(
-    (rel) => base + sep + rel.split("/").join(sep)
-  );
-  // 委托给共用实现，而不是**再抄一遍**。
-  //
-  // 早先这里是独立的一份完整实现，于是它和"拖进窗口直发"那条路径
-  // 各有一份**不完整**的准入检查（缺 trust_level / presence），
-  // 也各有一份"用 targetEndpoint 而非探测端点"的地址。
-  // 重复是这类漂移的根源，所以现在只保留一份。
-  await sendPathsIntoRemote(paths);
+  const paths = sourceKeys.map((rel) => base + sep + rel.split("/").join(sep));
+  await sendPathsIntoRemote(paths, sourceKeys);
 }
 
-/**
- * 取回成功时优先用对端原文。
- *
- * 原文里有实际要推的文件数。写死「已受理」会让用户分不出取回了几个文件。
- * 原文为空（旧对端）才退回「已受理」，并带上本机落点。
- */
-function pullAcceptedText(deviceName: string, destSub: string, peerMessage: string): string {
+function pullAcceptedText(
+  deviceName: string,
+  destSub: string,
+  peerMessage: string,
+  fallbackFromDisk = false
+): string {
   const peer = peerMessage.trim();
-  const where = destSub
-    ? `将取回到 ${localInfo.receive_dir}\\${destSub}`
-    : `将取回到 ${localInfo.receive_dir}`;
+  const where = `保存到 ${formatDestPath(destSub)}` + (fallbackFromDisk ? "（浏览本机磁盘时仅写入收件箱）" : "");
   if (!peer) return `${deviceName} 已受理，${where}`;
-  return `${deviceName}：${peer}。${where}`;
+  return `${deviceName}：${peer}，${where}`;
 }
 
-async function shuttleFetch() {
+function removeHandledRemoteSelection(
+  handledKeys: Set<string>,
+  startDeviceId: string,
+  startVolume: string,
+  startPath: string
+) {
+  if (handledKeys.size === 0) return;
+  if (
+    store.selectedDeviceId !== startDeviceId ||
+    remoteVolume.value !== startVolume ||
+    remotePath.value !== startPath
+  ) {
+    return;
+  }
+  for (const key of handledKeys) {
+    selectedRemoteNames.value.delete(key);
+  }
+}
+
+async function shuttleFetch(overrideKeys?: string[]) {
   const dev = store.selectedDevice;
-  if (!dev || selectedRemoteNames.value.size === 0) return;
-  // 探测和等对方确认都要时间。回来时可能已经换成另一台，
-  // 不能把这一台新选中的文件清掉，也不能把左栏刷成无关的一次刷新。
+  const files = Array.isArray(overrideKeys)
+    ? overrideKeys.filter(Boolean)
+    : Array.from(selectedRemoteNames.value);
+  if (!dev || files.length === 0) return;
+
   const deviceId = dev.device_id;
-  // 准入与发送方向**共用** `canDirectSendTo`。
-  //
-  // 方向不同但准入条件相同：能不能向这台设备**发起一次操作**，取决于
-  // 信任等级与可达性，与这次是"发过去"还是"要回来"无关。
-  // 分成两份写就必然漂移 —— 早先取回方向就缺了 `pending` 判断，
-  // 于是对一台未配对的设备点「取回」，用户看到的是协议层的「未配对」。
+  const startRemoteVolume = remoteVolume.value;
+  const startRemotePath = remotePath.value;
+  const handledKeys = new Set(files);
+
   const gate = await canDirectSendTo(dev);
   if (!gate.ok || !gate.endpoint) return;
 
-  const files = Array.from(selectedRemoteNames.value);
-  // 落点 = **左栏地址栏当前所在的目录**。
-  //
-  // 早先这里弹一个 `window.prompt` 要用户手打子目录，那是本末倒置：
-  // 左栏本来就是一个可以导航的文件系统，用户想去哪一层直接导航过去就行，
-  // 还要再手打一遍路径，既多一步又打错（而打错的后果是文件落在别处）。
-  //
-  // 唯一的例外：左栏在浏览**真实卷**（C:/D:）时，"当前目录"不在收件目录之内，
-  // 而取回的落点**必须**在收件目录之内（写入权限的语义：允许写，但落点
-  // 强制在收件目录，见 §2.4）。这时退回收件根并**说清楚为什么** ——
-  // 静默落到别处，用户会在别的地方找不到文件。
-  let destSub = "";
-  if (localVolumeMode.value) {
-    showToast(
-      "左栏正在浏览本机真实磁盘，取回的文件只能落在收件目录内。" +
-        `本次落到 ${localInfo.receive_dir}` +
-        "（在左栏切到「收件目录」即可直接落到地址栏所在的那一层）",
-      true
-    );
-  } else {
-    destSub = localPath.value;
-  }
+  const localDest = localDestSubPath();
+  const destSub = localDest.path;
+  const destHint = formatDestPath(destSub) + (localDest.fallback ? "（浏览本机磁盘时仅写入收件箱）" : "");
+
   try {
-    // 必须带上**当前浏览的卷**。不传的话对端会按 1.x 语义去收件目录里
-    // 找 `项目/2026/a.csv` —— 于是"右栏能浏览整个真实卷，点取回却说
-    // 文件不存在"。volume 空串只在本机收件目录镜像下才是对的。
     const curVolume = remoteVolumeMode.value ? remoteVolume.value : "";
-    showToast(`正在从 ${dev.device_name} 取回 ${files.length} 项…`);
-    // 用**探测过的端点**，与发送方向同一原则：可达性检查检的是哪个地址，
-    // 就往哪个地址发。早先这里用 `targetEndpoint`，于是变成
-    // "检查覆盖网、发往局域网"，可达性检查形同虚设。
+    // 合并取回进度与实际保存位置，避免被下一条 toast 覆盖
+    showToast(`正在从 ${dev.device_name} 取回 ${files.length} 项 → ${destHint}`);
     const outcome = await FeisuoBridge.requestPull(
       gate.endpoint.ip,
       gate.endpoint.port,
@@ -7012,11 +7229,10 @@ async function shuttleFetch() {
       curVolume
     );
     if (outcome.grantCodeRequired) {
-      // 协商回合: 不是失败, 待取清单必须保留
       const entered = await promptGrantCodeFromPeer(dev.device_name, "取回文件", "");
       if (store.selectedDeviceId !== deviceId) return;
       if (!entered) {
-        showToast("已保留选中项, 随时可以再试");
+        showToast("已保留选中项，随时可以再试");
         return;
       }
       const retry = await FeisuoBridge.requestPull(
@@ -7029,20 +7245,23 @@ async function shuttleFetch() {
       );
       if (store.selectedDeviceId !== deviceId) return;
       if (retry.grantCodeRequired) {
-        showToast("对方还需要核对匹配码, 请重试一次", true);
+        showToast("对方还需要核对匹配码，请重试一次", true);
         return;
       }
-      showToast(pullAcceptedText(dev.device_name, destSub, retry.message));
-      selectedRemoteNames.value.clear();
-      // 刷新左栏：与发送方向对称 —— "落到地址栏当前目录"这件事
-      // 必须**看得见**，否则用户会在别处找文件，或以为没生效。
-      if (destSub) void loadLocalFiles(destSub);
+      showToast(pullAcceptedText(dev.device_name, destSub, retry.message, localDest.fallback));
+      removeHandledRemoteSelection(handledKeys, deviceId, startRemoteVolume, startRemotePath);
+      if (!localVolumeMode.value && localPath.value === destSub) {
+        void loadLocalFiles(destSub);
+      }
       return;
     }
     if (store.selectedDeviceId !== deviceId) return;
-    showToast(pullAcceptedText(dev.device_name, destSub, outcome.message));
-    selectedRemoteNames.value.clear();
-    if (destSub) void loadLocalFiles(destSub);
+    showToast(pullAcceptedText(dev.device_name, destSub, outcome.message, localDest.fallback));
+    removeHandledRemoteSelection(handledKeys, deviceId, startRemoteVolume, startRemotePath);
+    // 仅当左栏仍处于收件箱且停留在目标目录（含根目录 ""）时刷新，不强行跳走
+    if (!localVolumeMode.value && localPath.value === destSub) {
+      void loadLocalFiles(destSub);
+    }
   } catch (e) {
     if (activeProgress.value && !activeProgress.value.settled) {
       activeProgress.value.settled = "failed";
@@ -7985,10 +8204,65 @@ function bootstrapRemoteBrowseMode() {
   remoteVolume.value = VOLUME_ANY;
 }
 
+const expandedDeviceIds = ref<Set<string>>(new Set());
+
+function toggleDeviceDetails(deviceId: string) {
+  const next = new Set(expandedDeviceIds.value);
+  if (next.has(deviceId)) next.delete(deviceId);
+  else next.add(deviceId);
+  expandedDeviceIds.value = next;
+}
+
+const duplicateDeviceNames = computed(() => {
+  const counts = new Map<string, number>();
+  for (const d of store.roster) {
+    const name = (d.device_name || "").trim();
+    if (!name) continue;
+    counts.set(name, (counts.get(name) || 0) + 1);
+  }
+  const dups = new Set<string>();
+  for (const [k, v] of counts) {
+    if (v > 1) dups.add(k);
+  }
+  return dups;
+});
+
+function deviceCompactStatus(dev: DeviceRosterEntry): string {
+  const dup = duplicateDeviceNames.value.has((dev.device_name || "").trim());
+  const ip = dev.ip || dev.last_ip || "";
+  if (dev.presence === "online") {
+    return dup && ip ? `在线 · ${ip}` : "在线";
+  }
+  if (dev.presence === "reconnecting") {
+    return dup && ip ? `重连中 · ${ip}` : "重连中…";
+  }
+  return dup && ip ? `离线 · ${ip}` : "离线";
+}
+
+function deviceRailTooltip(dev: DeviceRosterEntry): string {
+  const name = dev.device_name || dev.last_ip || "未知设备";
+  const status = dev.presence === "online" ? "在线" : dev.presence === "reconnecting" ? "重连中" : "离线";
+  const trust = dev.trust_level === "permanent" ? "已信任" : dev.trust_level === "session" ? "每次验证" : "未配对";
+  const ip = dev.ip || dev.last_ip;
+  return ip ? `${name} (${ip}) · ${status} · ${trust}` : `${name} · ${status} · ${trust}`;
+}
+
+async function probeAndRefreshDevice(dev: DeviceRosterEntry) {
+  const probed = await probeDeviceEndpoint(dev);
+  if (probed) {
+    showToast(`已重新连上「${dev.device_name}」(${probed.ip})`);
+    await refreshDevices(true);
+  } else {
+    showToast(`暂时无法连接到「${dev.device_name}」，请确认对方已打开飞梭`, true);
+  }
+}
+
 function getOsIcon(osType: string) {
   const t = (osType || "").toLowerCase();
   if (t.includes("android")) return "ph-fill ph-device-mobile";
-  if (t.includes("mac") || t.includes("ios")) return "ph-fill ph-apple-logo";
+  if (t.includes("ios") || t.includes("iphone") || t.includes("ipad")) return "ph-fill ph-device-mobile-camera";
+  if (t.includes("mac")) return "ph-fill ph-laptop";
+  if (t.includes("linux")) return "ph-fill ph-terminal-window";
   return "ph-fill ph-desktop";
 }
 
@@ -8084,6 +8358,82 @@ function getFileIcon(name: string) {
   flex-shrink: 0;
 }
 .titlebar-status-dot.online { background: var(--accent); }
+.titlebar-status-dot.error { background: var(--danger); }
+.mini-status-dot.error { background: var(--danger); }
+.device-card-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.device-detail-toggle {
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-tertiary);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.device-detail-toggle:hover {
+  background: var(--bg-hover-soft);
+  color: var(--text-primary);
+}
+.device-detail-drawer {
+  margin: 0 4px 4px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: var(--fs-caption);
+  color: var(--text-secondary);
+}
+.device-detail-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.device-detail-item code {
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+}
+.device-detail-action {
+  margin-top: 2px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-card);
+  color: var(--accent-text);
+  border-radius: var(--radius-sm);
+  padding: 3px 6px;
+  font-size: var(--fs-caption);
+  font-family: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+.device-detail-action:hover {
+  background: var(--bg-card-hover);
+}
+.radar-pulse-ring.is-error {
+  color: var(--danger-text);
+  border-color: var(--danger-border);
+}
+.discovery-status-text.is-error {
+  color: var(--danger-text);
+  font-weight: 600;
+}
+.discovery-error-detail {
+  margin: 0;
+  font-size: var(--fs-caption);
+  color: var(--text-secondary);
+  word-break: break-word;
+}
 
 .caption-controls {
   display: flex;
@@ -8108,17 +8458,17 @@ function getFileIcon(name: string) {
 .caption-btn:hover { background: var(--titlebar-hover); color: var(--text-primary); }
 .caption-btn.close-caption:hover { background: var(--win-close-hover); color: var(--text-on-solid); }
 
-/* 3. 主区域（支持 Expanded 252px ↔ M3 Compact Rail 68px） */
+/* 3. 主区域（支持 Expanded 216px ↔ M3 Compact Rail 56px） */
 .app-container {
   display: grid;
-  grid-template-columns: 252px 1fr;
+  grid-template-columns: 216px 1fr;
   min-height: 0;
   height: 100%;
   overflow: hidden;
   transition: grid-template-columns 0.18s ease;
 }
 .app-container.is-rail {
-  grid-template-columns: 68px 1fr;
+  grid-template-columns: 56px 1fr;
 }
 
 /* 4. 左侧边栏 */
@@ -8157,8 +8507,8 @@ function getFileIcon(name: string) {
 }
 .app-sidebar.is-rail .btn-open-pairing,
 .app-sidebar.is-rail .btn-sidebar-nav {
-  width: 44px;
-  height: 40px;
+  width: 40px;
+  height: 38px;
   padding: 0;
   justify-content: center;
 }
@@ -8971,8 +9321,8 @@ function getFileIcon(name: string) {
   cursor: pointer;
   outline: none;
   transition: background 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
-  min-width: 96px;
-  max-width: 175px;
+  min-width: 72px;
+  max-width: 132px;
 }
 .custom-dropdown-trigger:hover,
 .custom-dropdown-trigger.is-active {
@@ -9661,29 +10011,22 @@ function getFileIcon(name: string) {
 }
 .scope-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 
-/* 文件夹行的"整夹发送"按钮（§7.6）
- * 默认隐藏，悬停/选中时出现 —— 否则长列表右侧全是图标，很吵。 */
+/* 文件夹行的尾部操作按钮，与类型标签共用第 4 列避免隐式换行 */
 .dir-send-btn {
   flex: 0 0 auto;
-  width: 20px;
-  height: 20px;
+  width: 24px;
+  height: 24px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   border: none;
   border-radius: var(--radius-sm);
   background: transparent;
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
   cursor: pointer;
-  opacity: 0;
-  transition: opacity 0.12s;
+  transition: background 0.12s, color 0.12s;
 }
-.shuttle-file-line:hover .dir-send-btn,
-.dir-send-btn.is-on,
-.dir-send-btn:focus-visible {
-  opacity: 1;
-}
-.dir-send-btn:hover { background: var(--bg-hover-soft); color: var(--text-primary); }
+.dir-send-btn:hover:not(:disabled) { background: var(--bg-hover-soft); color: var(--text-primary); }
 .dir-send-btn.is-on { background: var(--bg-active); color: var(--accent-on-soft); }
 /* 禁用态最低 0.55：0.3 会让文字对比度掉到 2:1 附近，
  * 连"这个按钮存在"都看不出来 —— 而禁用态仍需要被识别。 */
@@ -9972,7 +10315,7 @@ function getFileIcon(name: string) {
 }
 
 .tab-page {
-  padding: 20px 24px;
+  padding: 12px 14px;
   overflow-y: auto;
   height: 100%;
   box-sizing: border-box;
@@ -10353,8 +10696,8 @@ function getFileIcon(name: string) {
 .tray-action-bottom { margin-top: 12px; }
 .execute-send-btn { width: 100%; height: 42px; justify-content: center; }
 
-/* 7. 双栏穿梭（收窄中间列 + 合并单行路径栏，把空间还给文件名） */
-.view-shuttle { display: grid; grid-template-columns: minmax(0, 1fr) 88px minmax(0, 1fr); gap: 12px; height: 100%; }
+/* 7. 双栏穿梭（紧凑边距与中间栏，把宽度优先还给文件名） */
+.view-shuttle { display: grid; grid-template-columns: minmax(0, 1fr) 60px minmax(0, 1fr); gap: 8px; height: 100%; min-width: 0; }
 .shuttle-side-pane {
   background: var(--bg-card);
   border: 1px solid var(--border-subtle);
@@ -10363,6 +10706,138 @@ function getFileIcon(name: string) {
   flex-direction: column;
   overflow: hidden;
   min-width: 0;
+  container-type: inline-size;
+  transition: border-color 0.15s;
+}
+.shuttle-side-pane.is-pane-focused {
+  border-color: var(--accent-border);
+}
+.pane-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-card);
+  min-width: 0;
+}
+.pane-search-box {
+  flex: 1 1 88px;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-tertiary);
+}
+.pane-search-box:focus-within {
+  border-color: var(--focus-ring);
+}
+.pane-search-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: var(--fs-caption);
+  font-family: inherit;
+  height: 20px;
+}
+.pane-search-input::placeholder {
+  color: var(--text-tertiary);
+}
+.pane-search-clear {
+  border: 0;
+  background: transparent;
+  color: var(--text-tertiary);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  padding: 0;
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+}
+.pane-search-clear:hover {
+  color: var(--text-primary);
+}
+.pane-sort-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.pane-sort-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--fs-caption);
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.pane-sort-btn:hover {
+  background: var(--bg-hover-soft);
+  color: var(--text-primary);
+}
+.pane-sort-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent-on-soft);
+  border-color: var(--accent-border);
+  font-weight: 600;
+}
+.shuttle-selection-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-card);
+  font-size: var(--fs-caption);
+  color: var(--text-secondary);
+  min-width: 0;
+}
+.selection-summary-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.selection-batch-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.batch-action-link {
+  border: 0;
+  background: transparent;
+  color: var(--accent-text);
+  font-size: var(--fs-caption);
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  padding: 1px 3px;
+  border-radius: var(--radius-sm);
+  white-space: nowrap;
+}
+.batch-action-link:hover:not(:disabled) {
+  background: var(--bg-hover-soft);
+}
+.batch-action-link:disabled {
+  color: var(--text-tertiary);
+  cursor: not-allowed;
 }
 .shuttle-pane-header {
   padding: 10px 12px;
@@ -10444,10 +10919,8 @@ function getFileIcon(name: string) {
   align-items: center;
   gap: 2px;
   font-size: var(--fs-caption);
-  overflow-x: auto;
-  scrollbar-width: none;
+  overflow: hidden;
 }
-.pane-breadcrumb::-webkit-scrollbar { display: none; }
 .crumb-copy-btn {
   width: 24px;
   height: 24px;
@@ -10467,13 +10940,23 @@ function getFileIcon(name: string) {
   color: var(--text-secondary);
   cursor: pointer;
   font-size: var(--fs-caption);
-  padding: 2px 6px;
+  padding: 2px 5px;
   border-radius: var(--radius-sm);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 24px;
+  flex: 0 1 auto;
   font-family: inherit;
 }
 .crumb-item:hover { color: var(--accent-text); background: var(--bg-hover-soft); }
-.crumb-item.is-current { color: var(--text-primary); font-weight: 600; cursor: default; }
+.crumb-item.is-current {
+  color: var(--text-primary);
+  font-weight: 600;
+  cursor: default;
+  flex: 0 1 auto;
+  min-width: 44px;
+}
 .crumb-sep { color: var(--text-tertiary); font-size: var(--fs-caption); flex-shrink: 0; }
 .pane-truncated-hint {
   display: flex;
@@ -10521,14 +11004,14 @@ function getFileIcon(name: string) {
 }
 .shuttle-file-line {
   display: grid;
-  /* 穿梭面板只有 ~250px 宽, 塞不下"名称 + 大小 + 完整日期"三列 ——
-     实测名称只剩 28px, 变成 "项..." 这种没法辨认的截断。
-     这里只保留"勾选 + 图标 + 名称 + 大小"(与资源管理器紧凑视图一致),
-     修改时间并入名称的 tooltip。 */
-  grid-template-columns: 18px 20px minmax(0, 1fr) auto;
-  gap: 8px;
+  /* 严格 4 列：勾选框 + 图标 + 中间省略文件名 + 尾部单元格（大小/目录操作）。
+     固定 36px 单行高度，避免第 5 子项触发 CSS Grid 隐式换行。 */
+  grid-template-columns: 18px 18px minmax(0, 1fr) auto;
+  gap: 6px;
   align-items: center;
-  padding: 7px 10px;
+  height: 36px;
+  min-height: 36px;
+  padding: 0 8px;
   border-radius: var(--radius-md);
   font-size: var(--fs-body);
   cursor: pointer;
@@ -10571,14 +11054,129 @@ function getFileIcon(name: string) {
   50% { opacity: 0.85; }
 }
 .check-box-square {
-  width: 15px;
-  height: 15px;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  background: transparent;
   border: 1.5px solid var(--border-strong);
   border-radius: var(--radius-sm);
   display: grid;
   place-items: center;
   font-size: var(--fs-caption);
   color: var(--accent-text);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.check-box-square:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+.check-box-square:disabled {
+  background: var(--bg-inset);
+  border-color: var(--border-subtle);
+  color: var(--text-tertiary);
+  cursor: not-allowed;
+}
+.dir-open-btn {
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+.dir-open-btn:hover {
+  background: var(--bg-hover-soft);
+  color: var(--accent-text);
+}
+.shuttle-drop-banner {
+  position: sticky;
+  top: 0;
+  z-index: var(--z-drop-focus);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  margin-bottom: 4px;
+  border-radius: var(--radius-md);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent-on-soft);
+  font-size: var(--fs-caption);
+  font-weight: 600;
+}
+.shuttle-pane-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-row-soft);
+  font-size: var(--fs-caption);
+  color: var(--text-secondary);
+  min-width: 0;
+}
+.shuttle-pane-footer.is-fallback {
+  background: var(--warn-soft);
+  color: var(--warn-on-soft);
+}
+.pane-dest-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pane-switch-inbox-btn {
+  flex: 0 0 auto;
+  border: 1px solid var(--warn-border);
+  background: var(--bg-card);
+  color: var(--text-primary);
+  border-radius: var(--radius-sm);
+  padding: 2px 7px;
+  font-size: var(--fs-caption);
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.pane-switch-inbox-btn:hover {
+  background: var(--bg-card-hover);
+}
+.dest-conflict-dialog {
+  width: 460px;
+  max-width: 92vw;
+}
+.dest-conflict-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.dest-conflict-desc {
+  margin: 0;
+  font-size: var(--fs-body);
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+.dest-conflict-desc strong {
+  color: var(--text-primary);
+}
+.dest-conflict-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.dest-conflict-actions button {
+  width: 100%;
+  justify-content: center;
 }
 .file-glyph { font-size: var(--fs-title); color: var(--text-secondary); }
 .file-glyph.dir { color: var(--warn-text); }
@@ -10589,12 +11187,53 @@ function getFileIcon(name: string) {
 .file-glyph.zip { color: var(--purple-text); }
 .file-glyph.audio { color: var(--purple-text); }
 .file-label-col {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-primary);
+}
+.file-label-head {
+  flex: 0 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--text-primary);
 }
-.file-size-col { color: var(--text-secondary); font-size: var(--fs-caption); margin-right: 6px; white-space: nowrap; }
+.file-label-tail {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+.file-tail-col {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  min-width: 0;
+  flex-shrink: 0;
+}
+.file-size-col {
+  color: var(--text-secondary);
+  font-size: var(--fs-caption);
+  white-space: nowrap;
+}
+.file-tail-col.is-dir-tail .dir-kind-tag {
+  color: var(--text-tertiary);
+}
+@container (max-width: 245px) {
+  .file-size-col {
+    display: none;
+  }
+  .custom-dropdown-trigger {
+    min-width: 58px;
+    max-width: 96px;
+    padding: 2px 5px;
+  }
+  .pane-toolbar {
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+}
 .shuttle-empty-tip { padding: 30px 16px; text-align: center; color: var(--text-tertiary); font-size: var(--fs-label); line-height: 1.6; }
 .shuttle-busy-hint {
   display: flex;
@@ -11186,16 +11825,127 @@ input:checked + .fluent-slider:before {
   line-height: 1.6;
 }
 
-/* 9. 底部传输进度条 */
+/* 9. 底部传输进度条（支持非模态可折叠队列） */
 .desktop-speed-dock {
-  height: 52px;
+  min-height: 52px;
   background: var(--bg-sidebar);
   border-top: 1px solid var(--border-subtle);
-  padding: 8px 24px;
+  padding: 8px 16px;
   display: flex;
   flex-direction: column;
   justify-content: center;
   gap: 6px;
+}
+.speed-dock-queue {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 156px;
+  overflow-y: auto;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.dock-queue-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  font-size: var(--fs-caption);
+  min-width: 0;
+}
+.dock-queue-row.is-settled {
+  opacity: 0.82;
+}
+.dock-queue-dir {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.dock-queue-dir.send { color: var(--info-text); }
+.dock-queue-dir.recv { color: var(--success-text); }
+.dock-queue-peer {
+  color: var(--text-secondary);
+  max-width: 12ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.dock-queue-name {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dock-queue-pct,
+.dock-queue-speed,
+.dock-queue-eta,
+.speed-dock-pct,
+.speed-dock-eta {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.dock-queue-pct,
+.speed-dock-pct {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.dock-queue-speed {
+  color: var(--accent-text);
+  font-family: var(--font-mono);
+}
+.dock-queue-eta,
+.speed-dock-eta {
+  color: var(--text-secondary);
+  font-size: var(--fs-caption);
+}
+.dock-queue-btn {
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-secondary);
+  border-radius: var(--radius-sm);
+  padding: 1px 6px;
+  font-size: var(--fs-caption);
+  font-family: inherit;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.dock-queue-btn:hover {
+  background: var(--bg-hover-soft);
+  color: var(--text-primary);
+}
+.dock-queue-btn.danger {
+  color: var(--danger-text);
+  border-color: var(--danger-border);
+}
+.dock-queue-btn.danger:hover {
+  background: var(--danger-solid);
+  color: var(--text-on-solid);
+}
+.speed-dock-dir-label {
+  flex-shrink: 0;
+  color: var(--text-secondary);
+}
+.speed-dock-peer {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  font-size: var(--fs-caption);
+  max-width: 16ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .desktop-speed-dock.failed .speed-bandwidth-rate { color: var(--danger-text); }
 .speed-dock-meta { display: flex; justify-content: space-between; font-size: var(--fs-label); gap: 16px; }
@@ -12147,18 +12897,22 @@ input:checked + .fluent-slider:before {
 
 /* M3 响应式窗口断点（Compact / Medium 桌面小窗适配） */
 @media (max-width: 860px) {
-  .app-container {
-    grid-template-columns: 216px 1fr;
+  .app-container:not(.is-rail) {
+    grid-template-columns: 208px 1fr;
   }
   .workspace-tabs-bar {
-    padding: 8px 14px;
+    padding: 8px 12px;
   }
   .tab-page {
-    padding: 14px 16px;
+    padding: 10px 12px;
   }
   .view-shuttle {
-    grid-template-columns: minmax(0, 1fr) 72px minmax(0, 1fr);
-    gap: 8px;
+    grid-template-columns: minmax(0, 1fr) 54px minmax(0, 1fr);
+    gap: 6px;
+  }
+  .shuttle-op-button {
+    height: 46px;
+    font-size: var(--fs-caption);
   }
   .drag-drop-card.is-compact {
     flex-wrap: wrap;
@@ -12170,6 +12924,13 @@ input:checked + .fluent-slider:before {
   }
   .segmented-tabs button {
     padding: 0 10px;
+  }
+  .pane-address-bar {
+    padding: 5px 6px;
+    gap: 4px;
+  }
+  .shuttle-pane-header {
+    padding: 8px 10px;
   }
 }
 </style>

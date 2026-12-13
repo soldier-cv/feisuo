@@ -170,6 +170,19 @@ async fn main() {
                 if let Ok(icon) = tauri::image::Image::from_bytes(include_bytes!("../icons/128x128@2x.png")) {
                     let _ = window.set_icon(icon);
                 }
+                // 默认窗口 1080x720，但必须受当前显示器工作区约束（如 1366x768 @ 125%/150% DPI）
+                if let Ok(Some(monitor)) = window.current_monitor() {
+                    let scale = monitor.scale_factor().max(1.0);
+                    let work = monitor.work_area();
+                    let work_w = (work.size.width as f64 / scale).floor();
+                    let work_h = (work.size.height as f64 / scale).floor();
+                    let target_w = 1080.0_f64.min((work_w - 32.0).max(680.0));
+                    let target_h = 720.0_f64.min((work_h - 32.0).max(500.0));
+                    if target_w < 1080.0 || target_h < 720.0 {
+                        let _ = window.set_size(tauri::LogicalSize::new(target_w, target_h));
+                        let _ = window.center();
+                    }
+                }
                 // 启动时直接显示主窗口；只有"关窗"才隐藏到托盘，
                 // 自启动作与手动启动保持一致，不需要按 is_daemon 分流。
                 let _ = window.show();
@@ -271,6 +284,7 @@ async fn main() {
             commands::list_remote_files,
             commands::request_pull,
             commands::probe_file_sizes,
+            commands::read_local_file_preview,
             commands::preview_send_paths,
             commands::resolve_input_paths,
             commands::list_device_endpoints,

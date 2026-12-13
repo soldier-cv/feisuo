@@ -274,6 +274,16 @@ export interface PairPin {
   ttl_secs: number;
 }
 
+export interface LocalFilePreview {
+  kind: "image" | "text" | "too_large" | "unsupported" | "error";
+  fileName: string;
+  size: number;
+  truncated: boolean;
+  textContent: string | null;
+  imageDataUrl: string | null;
+  reason: string | null;
+}
+
 export interface DiskFileInfo {
   name: string;
   is_dir: boolean;
@@ -1044,10 +1054,15 @@ export class FeisuoBridge {
       if (relPath === "") {
         return {
           ...base,
+          total: 7,
           files: [
-            { name: "项目架构规范与部署指南.pdf", is_dir: false, size: 19503513, size_formatted: "18.6 MB", modified: "2026-09-28 11:20" },
-            { name: "飞梭跨端核心引擎设计草案.docx", is_dir: false, size: 1258291, size_formatted: "1.2 MB", modified: "2026-09-28 10:14" },
             { name: "素材与设计稿", is_dir: true, size: 0, size_formatted: "文件夹", modified: "2026-09-27 16:30" },
+            { name: "2026年度交付归档_华东大区_第一批", is_dir: true, size: 0, size_formatted: "文件夹", modified: "2026-09-27 15:10" },
+            { name: "2026年度交付归档_华东大区_第二批", is_dir: true, size: 0, size_formatted: "文件夹", modified: "2026-09-27 15:18" },
+            { name: "项目架构规范与部署指南_v1.2.pdf", is_dir: false, size: 19503513, size_formatted: "18.6 MB", modified: "2026-09-28 11:20" },
+            { name: "项目架构规范与部署指南_v2.0.pdf", is_dir: false, size: 20480000, size_formatted: "19.5 MB", modified: "2026-09-28 11:35" },
+            { name: "feisuo-core-release.2026.tar.gz", is_dir: false, size: 8519680, size_formatted: "8.1 MB", modified: "2026-09-28 10:14" },
+            { name: "LICENSE_MIT_NOTICE_NOEXT", is_dir: false, size: 1420, size_formatted: "1.4 KB", modified: "2026-09-25 09:00" },
           ],
           current_path: "",
           parent_path: null,
@@ -1122,10 +1137,13 @@ export class FeisuoBridge {
       if (relPath === "") {
         return {
           ...base,
+          total: 5,
           files: [
-            { name: "IMG_2026_0928_Live.jpg", is_dir: false, size: 4404019, size_formatted: "4.2 MB", modified: "09-28 11:42" },
-            { name: "VID_20260927_4K.mp4", is_dir: false, size: 673185792, size_formatted: "642 MB", modified: "09-27 21:10" },
             { name: "素材与设计稿", is_dir: true, size: 0, size_formatted: "文件夹", modified: "09-27 16:30" },
+            { name: "研发文档归档_2026_Q4", is_dir: true, size: 0, size_formatted: "文件夹", modified: "09-27 14:20" },
+            { name: "IMG_2026_0928_Live_final.jpg", is_dir: false, size: 4404019, size_formatted: "4.2 MB", modified: "09-28 11:42" },
+            { name: "VID_20260927_4K_v2.mp4", is_dir: false, size: 673185792, size_formatted: "642 MB", modified: "09-27 21:10" },
+            { name: "CHANGELOG_RELEASE_2026", is_dir: false, size: 4096, size_formatted: "4.0 KB", modified: "09-26 19:00" },
           ],
           currentPath: "",
           parentPath: null,
@@ -1316,6 +1334,62 @@ export class FeisuoBridge {
   static async probeFileSizes(paths: string[]): Promise<Record<string, number>> {
     if (notInTauri()) return {};
     return invokeSafe<Record<string, number>>("probe_file_sizes", { paths }, () => ({}));
+  }
+
+  /**
+   * 本机文件受限只读预览（FS-16）。
+   * 仅在用户主动触发预览时按需调用；列表浏览绝不自动读取文件内容。
+   */
+  static async readLocalFilePreview(path: string): Promise<LocalFilePreview> {
+    if (notInTauri()) {
+      const fileName = path.split(/[\\/]/).filter(Boolean).pop() || path;
+      const lower = fileName.toLowerCase();
+      if (/\.(png|jpg|jpeg|webp|gif|bmp)$/.test(lower)) {
+        return {
+          kind: "image",
+          fileName,
+          size: 2048,
+          truncated: false,
+          textContent: null,
+          imageDataUrl:
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+          reason: null,
+        };
+      }
+      if (/\.(txt|md|json|log|ts|js|rs|vue|css|html|toml|yml|yaml)$/.test(lower) || !lower.includes(".")) {
+        return {
+          kind: "text",
+          fileName,
+          size: 1420,
+          truncated: false,
+          textContent: `# ${fileName}\n\n飞梭演示模式文本预览（实际桌面端会按需读取前 128 KB 内容，图片限制 5 MB）。`,
+          imageDataUrl: null,
+          reason: null,
+        };
+      }
+      return {
+        kind: "unsupported",
+        fileName,
+        size: 0,
+        truncated: false,
+        textContent: null,
+        imageDataUrl: null,
+        reason: "暂不支持预览此文件格式，请点「定位文件」使用系统默认应用打开",
+      };
+    }
+    return invokeSafe<LocalFilePreview>(
+      "read_local_file_preview",
+      { path },
+      () => ({
+        kind: "error",
+        fileName: path,
+        size: 0,
+        truncated: false,
+        textContent: null,
+        imageDataUrl: null,
+        reason: "读取文件预览失败",
+      })
+    );
   }
 
   static async openReceiveFolder(): Promise<void> {

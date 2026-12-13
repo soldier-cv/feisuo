@@ -1767,3 +1767,199 @@ pub fn open_update_page(url: Option<String>) -> Result<bool, String> {
     crate::updater::open_release_page(url.as_deref().unwrap_or(""))?;
     Ok(true)
 }
+
+/// 本机受限只读文件预览结果（FS-16）。
+///
+/// 仅在用户显式点击预览时按需读取，浏览目录列表时绝不自动读取文件内容。
+/// 图片限制 5 MiB（排除 SVG 防脚本执行）；文本限制前 128 KiB。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalFilePreview {
+    pub kind: String,
+    pub file_name: String,
+    pub size: u64,
+    pub truncated: bool,
+    pub text_content: Option<String>,
+    pub image_data_url: Option<String>,
+    pub reason: Option<String>,
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((bytes.len() + 2) / 3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+#[tauri::command]
+pub fn read_local_file_preview(path: String) -> Result<LocalFilePreview, String> {
+    use std::io::Read;
+
+    const MAX_TEXT_BYTES: u64 = 128 * 1024;
+    const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
+
+    let p = std::path::PathBuf::from(&path);
+    let file_name = p
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.clone());
+
+    let meta = std::fs::symlink_metadata(&p)
+        .map_err(|e| format!("无法读取文件信息：{}", e))?;
+    if meta.file_type().is_symlink() {
+        return Ok(LocalFilePreview {
+            kind: "unsupported".into(),
+            file_name,
+            size: 0,
+            truncated: false,
+            text_content: None,
+            image_data_url: None,
+            reason: Some("出于安全限制，暂不预览符号链接".into()),
+        });
+    }
+    if !meta.is_file() {
+        return Ok(LocalFilePreview {
+            kind: "unsupported".into(),
+            file_name,
+            size: 0,
+            truncated: false,
+            text_content: None,
+            image_data_url: None,
+            reason: Some("仅支持预览普通文件".into()),
+        });
+    }
+
+    let size = meta.len();
+    let ext = p
+        .extension()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+
+    let image_mime = match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "bmp" => Some("image/bmp"),
+        _ => None,
+    };
+
+    if let Some(mime) = image_mime {
+        if size > MAX_IMAGE_BYTES {
+            return Ok(LocalFilePreview {
+                kind: "too_large".into(),
+                file_name,
+                size,
+                truncated: false,
+                text_content: None,
+                image_data_url: None,
+                reason: Some("图片超过 5 MB 预览上限，请点「定位文件」使用系统查看器打开".into()),
+            });
+        }
+        let bytes = std::fs::read(&p).map_err(|e| format!("读取图片失败：{}", e))?;
+        let data_url = format!("data:{};base64,{}", mime, encode_base64(&bytes));
+        return Ok(LocalFilePreview {
+            kind: "image".into(),
+            file_name,
+            size,
+            truncated: false,
+            text_content: None,
+            image_data_url: Some(data_url),
+            reason: None,
+        });
+    }
+
+    let is_known_text = matches!(
+        ext.as_str(),
+        "" | "txt"
+            | "md"
+            | "markdown"
+            | "json"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "xml"
+            | "csv"
+            | "tsv"
+            | "log"
+            | "ini"
+            | "conf"
+            | "cfg"
+            | "env"
+            | "rs"
+            | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "vue"
+            | "css"
+            | "scss"
+            | "html"
+            | "htm"
+            | "py"
+            | "sh"
+            | "ps1"
+            | "bat"
+            | "kt"
+            | "java"
+            | "go"
+            | "c"
+            | "h"
+            | "cpp"
+            | "hpp"
+            | "sql"
+    );
+
+    if !is_known_text {
+        return Ok(LocalFilePreview {
+            kind: "unsupported".into(),
+            file_name,
+            size,
+            truncated: false,
+            text_content: None,
+            image_data_url: None,
+            reason: Some("暂不支持预览此文件格式，请点「定位文件」使用系统默认应用打开".into()),
+        });
+    }
+
+    let f = std::fs::File::open(&p).map_err(|e| format!("打开文件失败：{}", e))?;
+    let mut buf = Vec::new();
+    f.take(MAX_TEXT_BYTES)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("读取文件内容失败：{}", e))?;
+
+    let probe_len = buf.len().min(4096);
+    if buf[..probe_len].contains(&0) {
+        return Ok(LocalFilePreview {
+            kind: "unsupported".into(),
+            file_name,
+            size,
+            truncated: false,
+            text_content: None,
+            image_data_url: None,
+            reason: Some("该文件包含二进制内容，暂不支持文本预览".into()),
+        });
+    }
+
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    Ok(LocalFilePreview {
+        kind: "text".into(),
+        file_name,
+        size,
+        truncated: size > MAX_TEXT_BYTES,
+        text_content: Some(text),
+        image_data_url: None,
+        reason: None,
+    })
+}

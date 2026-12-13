@@ -1199,19 +1199,23 @@ fn manual_ip_entry_must_validate_format_not_just_emptiness() {
 /// 关键在于这个缺陷**不报错**：界面只是"少了个角标"，没有任何异常信号。
 #[test]
 fn flex_children_carrying_remote_text_must_handle_overflow() {
-    let vue = std::fs::read_to_string(ui_src().join("App.vue")).expect("读取 App.vue 失败");
-    let src = strip_comments(&vue);
+    let app_vue = std::fs::read_to_string(ui_src().join("App.vue")).expect("读取 App.vue 失败");
+    let pane_path = ui_src().join("components").join("shuttle").join("FilePane.vue");
+    let pane_vue = if pane_path.is_file() {
+        std::fs::read_to_string(&pane_path).expect("读取 FilePane.vue 失败")
+    } else {
+        app_vue.clone()
+    };
+    let app_src = strip_comments(&app_vue);
+    let src = strip_comments(&pane_vue);
 
     // 设备名是对端可控、长度不可限的，必须落在显式元素里。
-    // ⚠️ 判据点名 .pane-name-text，不能只 checks("text-overflow")：
-    // 文件里已有 15 处 text-overflow，改错地方照样通过。
     assert!(
         src.contains("class=\"pane-name-text\""),
         "找不到 .pane-name-text —— 设备名回到了裸文本，flex 匿名项会把它后面的 \
          计数角标挤出容器再裁掉（四象限 A：角标右缘 438 > 容器 310）"
     );
 
-    // 两个面板都要包（本机卷标 / 对端设备名）
     let mut i = 0;
     let mut panes = 0;
     while let Some(at) = src[i..].find("<div class=\"pane-name\">") {
@@ -1228,7 +1232,16 @@ fn flex_children_carrying_remote_text_must_handle_overflow() {
         );
         i = start + end;
     }
-    assert!(panes >= 2, "只找到 {} 个 .pane-name，本机/对端两个面板都应有", panes);
+    if pane_path.is_file() {
+        let mounted_panes = app_src.matches("<FilePane").count();
+        assert!(
+            panes >= 1 && mounted_panes >= 2,
+            "共用组件 FilePane.vue 应包含 .pane-name 且 App.vue 挂载左右两栏（当前 mounted={}）",
+            mounted_panes
+        );
+    } else {
+        assert!(panes >= 2, "只找到 {} 个 .pane-name，本机/对端两个面板都应有", panes);
+    }
 
     // 省略号三件套，缺一不可（这里才是真正必需的那部分）
     let tstart = src.find(".pane-name-text {").expect("没有 .pane-name-text 规则");
