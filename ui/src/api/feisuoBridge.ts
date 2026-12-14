@@ -32,7 +32,14 @@ export interface LocalDeviceInfo {
 }
 
 /** 更新流程阶段 (与 Rust 侧 UpdatePhase 一一对应) */
-export type UpdatePhase = "idle" | "checking" | "downloading" | "ready" | "uptodate" | "failed";
+export type UpdatePhase =
+  | "idle"
+  | "checking"
+  | "available"
+  | "downloading"
+  | "ready"
+  | "uptodate"
+  | "failed";
 
 /** 更新状态快照; 由命令返回, 也通过 feisuo://update-status 事件推送 */
 export interface UpdateStatus {
@@ -50,6 +57,8 @@ export interface UpdateStatus {
   busy: boolean;
   /** 是否为安装版（true: 安装版; false: 绿色便携版） */
   isInstalled?: boolean;
+  /** 已知存在可用更新 —— 标题栏更新徽标据此显示 */
+  updateAvailable?: boolean;
   /**
    * 单调递增的发布序号（与 Rust 侧 `UpdateStatus.seq` 一一对应）。
    *
@@ -1597,6 +1606,7 @@ export class FeisuoBridge {
         releasePage: "https://gitee.com/huaxudong/feisuo/releases",
         busy: false,
         isInstalled: false,
+        updateAvailable: false,
         seq: 0,
         lastCheckedAtMs: 0,
       };
@@ -1610,9 +1620,15 @@ export class FeisuoBridge {
    * 过程状态由 `feisuo://update-status` 事件推送, 所以这里返回的
    * 只是**结束态**快照, 界面上不要靠它显示进度。
    */
-  static async checkForUpdate(interactive = true): Promise<UpdateStatus> {
+  static async checkForUpdate(interactive = true, download = false): Promise<UpdateStatus> {
     if (notInTauri()) return await this.getUpdateStatus();
-    return invokeSafe<UpdateStatus>("check_for_update", { interactive });
+    return invokeSafe<UpdateStatus>("check_for_update", { interactive, download });
+  }
+
+  /** 用户确认后下载更新（自动检查/手动检查都只探版本号，不会走到这里） */
+  static async downloadUpdate(): Promise<UpdateStatus> {
+    if (notInTauri()) return await this.getUpdateStatus();
+    return invokeSafe<UpdateStatus>("download_update");
   }
 
   /**
@@ -1630,6 +1646,18 @@ export class FeisuoBridge {
   static async openUpdatePage(url?: string): Promise<boolean> {
     if (notInTauri()) return true;
     return invokeSafe<boolean>("open_update_page", { url: url ?? null });
+  }
+
+  /** 查询当前是否存在飞梭创建的桌面快捷方式 */
+  static async getDesktopShortcut(): Promise<boolean> {
+    if (notInTauri()) return false;
+    return invokeSafe<boolean>("manage_desktop_shortcut", { enabled: null });
+  }
+
+  /** 创建或移除桌面快捷方式，返回操作后的状态 */
+  static async setDesktopShortcut(enabled: boolean): Promise<boolean> {
+    if (notInTauri()) return enabled;
+    return invokeSafe<boolean>("manage_desktop_shortcut", { enabled });
   }
 
   /** 更新状态变化 (检查中 / 下载进度 / 就绪 / 失败) */

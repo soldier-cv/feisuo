@@ -13,15 +13,22 @@
         >
           <i class="ph ph-sidebar-simple"></i>
         </button>
-        <div class="brand-badge">
-          <img src="/favicon.svg" alt="飞梭" class="brand-logo-img" />
+        <div
+          class="brand-about-trigger"
+          role="button"
+          tabindex="0"
+          v-key-activate
+          :title="updateStatus.updateAvailable ? '发现新版本 · 点击查看关于' : '关于飞梭'"
+          :aria-label="updateStatus.updateAvailable ? '发现新版本，点击查看关于' : '关于飞梭'"
+          @mousedown.stop
+          @click.stop="openAbout"
+        >
+          <span class="brand-badge">
+            <img src="/favicon.svg" alt="" class="brand-logo-img" />
+          </span>
+          <h1 class="brand-text">飞梭 Feisuo</h1>
+          <span v-if="updateStatus.updateAvailable" class="brand-update-dot"></span>
         </div>
-        <h1 class="brand-text">飞梭 Feisuo</h1>
-        <span
-          class="titlebar-status-dot"
-          :class="{ online: engineOnline, error: !!engineError }"
-          :title="engineError ? `服务启动失败 · ${engineError}` : engineOnline ? `局域网在线 · ${localInfo.local_ip}` : '正在连接本机服务…'"
-        ></span>
       </div>
 
       <!-- 窗口控制区 -->
@@ -1787,56 +1794,43 @@
 
               <div class="setting-item-block">
                 <div class="setting-desc-text">
-                  <strong title="开启后周期性自动检查新版本并在后台静默下载，下载完成点「立即更新」即可安装">自动检查并下载更新</strong>
-                  <span class="setting-sub-hint">发现新版本会后台下载，完成后点击「立即更新」升级。</span>
+                  <strong title="开启后启动时和每 30 分钟检查一次新版本，发现新版只提示，不会自动下载">自动检查更新</strong>
+                  <span class="setting-sub-hint">发现新版本仅提示，不会在后台下载；确认后到「关于 / 更新」里下载安装。</span>
                 </div>
                 <label class="fluent-switch">
-                  <input aria-label="自动检查并下载更新" type="checkbox" v-model="localInfo.auto_check_update" @change="toggleAutoUpdate" />
+                  <input aria-label="自动检查更新" type="checkbox" v-model="localInfo.auto_check_update" @change="toggleAutoUpdate" />
                   <span class="fluent-slider"></span>
                 </label>
               </div>
 
-              <div class="setting-item-block update-block">
+              <div class="setting-item-block">
                 <div class="setting-desc-text">
-                  <strong>检查更新</strong>
-                  <span class="path-mono" :class="{ 'update-failed': updateStatus.phase === 'failed' }">
-                    {{ updateStatusText }}
-                  </span>
-                  <span class="setting-sub-hint">上次检查：{{ lastCheckedText }}</span>
+                  <strong>关于 / 更新</strong>
+                  <span class="setting-sub-hint">版本信息、发行版地址与在线升级</span>
                 </div>
                 <div class="setting-action-group">
-                  <div
-                    v-if="updateStatus.phase === 'downloading' && updateStatus.bytesTotal > 0"
-                    class="update-progress-track"
-                  >
-                    <div
-                      class="update-progress-fill"
-                      :style="{ transform: `scaleX(${updatePercent / 100})` }"
-                    ></div>
-                  </div>
-                  <button
-                    class="btn-fluent-secondary"
-                    @click="checkForUpdate"
-                    :disabled="updateStatus.busy"
-                  >
-                    <i class="ph" :class="updateStatus.busy ? 'ph-spinner ph-spin' : 'ph-arrows-clockwise'"></i>
-                    {{ updateStatus.busy ? '进行中…' : '检查更新' }}
-                  </button>
-                  <button
-                    v-if="updateStatus.phase === 'ready' || (updateStatus.phase === 'failed' && updateStatus.pendingPath)"
-                    class="btn-fluent-primary"
-                    @click="applyUpdate"
-                  >
-                    <i class="ph ph-download"></i>
-                    {{ updateStatus.phase === 'ready' ? '立即更新' : '安装已下载的版本' }}
+                  <button class="btn-fluent-secondary" @click="openAbout">
+                    <i class="ph ph-info"></i> 打开关于
                   </button>
                 </div>
               </div>
 
-              <div class="settings-footer-note">
-                <i class="ph ph-info"></i>
-                飞梭 v{{ localInfo.app_version || '0.1.0' }}
+              <div class="setting-item-block">
+                <div class="setting-desc-text">
+                  <strong>桌面快捷方式</strong>
+                  <span class="setting-sub-hint">在桌面创建或移除「飞梭」图标；升级不会自动创建</span>
+                </div>
+                <label class="fluent-switch">
+                  <input
+                    aria-label="桌面快捷方式"
+                    type="checkbox"
+                    v-model="desktopShortcutEnabled"
+                    @change="toggleDesktopShortcut"
+                  />
+                  <span class="fluent-slider"></span>
+                </label>
               </div>
+
             </section>
           </div>
         </div>
@@ -2317,6 +2311,20 @@
       @locate="openFileInFolder($event)"
     />
 
+    <!-- 标题栏品牌 / 设置入口共用的「关于飞梭」弹窗 -->
+    <AboutModal
+      v-if="aboutOpen"
+      :update-status="updateStatus"
+      :version="localInfo.app_version"
+      :is-installed="!!updateStatus.isInstalled"
+      :last-checked-text="lastCheckedText"
+      @close="closeAbout"
+      @check-update="checkForUpdate"
+      @download-update="downloadUpdate"
+      @apply-update="applyUpdate"
+      @open-page="openAboutReleasePage"
+    />
+
     <!-- 待发清单保存位置冲突确认弹窗（FS-06） -->
     <div v-if="destConflictDialog" class="fluent-modal-overlay" @click.self="resolveDestConflict('cancel')">
       <div
@@ -2613,6 +2621,7 @@ import {
 import { useDeviceStore } from "./stores/deviceStore";
 import FilePane from "./components/shuttle/FilePane.vue";
 import FilePreviewModal from "./components/shuttle/FilePreviewModal.vue";
+import AboutModal from "./components/AboutModal.vue";
 import TransferSpeedDock from "./components/TransferSpeedDock.vue";
 import { useShuttlePaneControls, type PaneBookmarkEntry } from "./composables/useShuttleSelection";
 import { useShuttleBookmarks } from "./composables/useShuttleBookmarks";
@@ -3061,44 +3070,46 @@ const updateStatus = ref<UpdateStatus>({
   releasePage: "",
   busy: false,
   isInstalled: false,
+  updateAvailable: false,
   seq: 0,
   lastCheckedAtMs: 0,
 });
 const manualCheckingUpdate = ref(false);
 
-/**
- * 更新状态文案。
- *
- * 相较 Rust 侧 `message` 多一层兜底: 后端 message 为空时**绝不能**显示空白 ——
- * 托盘常驻下这块区域是用户判断"程序是不是在偷偷联网"的唯一依据,
- * 空白等于"有话没说"。
- */
-const updateStatusText = computed(() => {
-  const s = updateStatus.value;
-  if (s.message) return s.message;
-  switch (s.phase) {
-    case "checking":
-      return "正在检查更新…";
-    case "downloading":
-      return s.bytesTotal > 0
-        ? `正在下载 ${Math.round((s.bytesReceived / s.bytesTotal) * 100)}%`
-        : "正在下载新版本…";
-    case "ready":
-      return "新版本已下载就绪";
-    case "uptodate":
-      return `当前已是最新版本 v${s.currentVersion || localInfo.app_version}`;
-    case "failed":
-      return "检查更新失败，可点「前往下载页」手动下载";
-    default:
-      return "尚未检查";
-  }
-});
+// 「关于飞梭」弹窗：标题栏品牌与设置页入口共用同一份状态和内容。
+const aboutOpen = ref(false);
+function openAbout() {
+  aboutOpen.value = true;
+}
+function closeAbout() {
+  aboutOpen.value = false;
+}
 
-const updatePercent = computed(() => {
-  const { bytesReceived, bytesTotal } = updateStatus.value;
-  if (bytesTotal <= 0) return 0;
-  return Math.min(100, Math.round((bytesReceived / bytesTotal) * 100));
-});
+const desktopShortcutEnabled = ref(false);
+
+async function toggleDesktopShortcut() {
+  const desired = desktopShortcutEnabled.value;
+  try {
+    const actual = await FeisuoBridge.setDesktopShortcut(desired);
+    desktopShortcutEnabled.value = actual;
+    showToast(desired ? "已创建桌面快捷方式" : "已移除桌面快捷方式");
+  } catch (e) {
+    desktopShortcutEnabled.value = !desired;
+    showToast(FeisuoBridge.describeError(e, "设置桌面快捷方式失败"), true);
+  }
+}
+
+async function openAboutReleasePage(target: "gitee" | "github") {
+  const url =
+    target === "gitee"
+      ? "https://gitee.com/huaxudong/feisuo/releases"
+      : "https://github.com/soldier-cv/feisuo/releases";
+  try {
+    await FeisuoBridge.openUpdatePage(url);
+  } catch (e) {
+    showToast(FeisuoBridge.describeError(e, "打开发行版页面失败"), true);
+  }
+}
 
 /**
  * 「上次检查」的展示文案。
@@ -3806,6 +3817,7 @@ const ESCAPABLE_MODALS: Array<{ ref: () => unknown; close: () => void }> = [
   { ref: () => showPathsModal.value, close: () => (showPathsModal.value = false) },
   { ref: () => showActiveTransfersModal.value, close: () => (showActiveTransfersModal.value = false) },
   { ref: () => filePreviewState.value, close: () => closeFilePreview() },
+  { ref: () => aboutOpen.value, close: () => closeAbout() },
   { ref: () => destConflictDialog.value, close: () => resolveDestConflict("cancel") },
   { ref: () => codePrompt.value, close: () => cancelCodePrompt() }
 ];
@@ -4054,9 +4066,10 @@ onMounted(async () => {
         }
       }
     }),
-    // 托盘菜单触发「检查更新」：唤窗后切到系统设置页，并给予用户正在检查的明确反馈
+    // 托盘菜单触发「检查更新」：唤窗后打开「关于 / 更新」弹窗，
+    // 那里是检查、下载、安装更新的唯一入口。
     await FeisuoBridge.onOpenSettingsUpdate(() => {
-      currentTab.value = "settings";
+      aboutOpen.value = true;
       manualCheckingUpdate.value = true;
       updateStatus.value = {
         ...updateStatus.value,
@@ -4856,6 +4869,12 @@ function historyStatusText(status: string): string {
 
 async function loadSettingsData() {
   await Promise.all([loadLocalInfo(), loadTransferHistory()]);
+  // 用户可能在资源管理器里手动删过图标，切回设置页时重新核对真实状态。
+  try {
+    desktopShortcutEnabled.value = await FeisuoBridge.getDesktopShortcut();
+  } catch {
+    // 读不到就保持原样，不把一次查询失败当成用户关掉了开关。
+  }
 }
 
 async function loadTrustedDevices() {
@@ -7513,7 +7532,7 @@ async function checkForUpdate() {
     // 45 秒与看门狗同一量级：正常情况下后端 CHECK_BUDGET 25 秒内必收尾，
     // 下载阶段由进度事件不断重置，不会误伤。
     const nextStatus = await Promise.race([
-      FeisuoBridge.checkForUpdate(true),
+      FeisuoBridge.checkForUpdate(true, false),
       new Promise<null>((resolve) => setTimeout(() => resolve(null), 46_000)),
     ]);
     if (!nextStatus) {
@@ -7526,6 +7545,8 @@ async function checkForUpdate() {
     else clearUpdateWatchdog();
     if (updateStatus.value.phase === "uptodate") {
       showToast(`当前已是最新版本 v${updateStatus.value.currentVersion || localInfo.app_version}`);
+    } else if (updateStatus.value.phase === "available") {
+      showToast(`发现新版本 ${updateStatus.value.tagName || ""}，可下载更新`);
     } else if (updateStatus.value.phase === "ready") {
       showToast("新版本已下载，可点击「立即更新」");
     } else if (updateStatus.value.phase === "downloading") {
@@ -7535,6 +7556,42 @@ async function checkForUpdate() {
     }
   } catch (e) {
     const errorMsg = FeisuoBridge.describeError(e, "检查更新失败");
+    updateStatus.value = {
+      ...updateStatus.value,
+      phase: "failed",
+      message: errorMsg,
+      busy: false,
+    };
+    showToast(errorMsg, true);
+  } finally {
+    manualCheckingUpdate.value = false;
+  }
+}
+
+async function downloadUpdate() {
+  try {
+    manualCheckingUpdate.value = true;
+    updateStatus.value = {
+      ...updateStatus.value,
+      phase: "downloading",
+      message: "正在下载更新…",
+      busy: true,
+    };
+    // 下载可能持续几分钟，不用固定超时；进度事件会重置看门狗，
+    // 真卡住时由看门狗落到失败态。
+    armUpdateWatchdog();
+    showToast("正在下载更新…");
+    const nextStatus = await FeisuoBridge.downloadUpdate();
+    adoptUpdateStatus(nextStatus);
+    if (updateStatus.value.busy) armUpdateWatchdog();
+    else clearUpdateWatchdog();
+    if (updateStatus.value.phase === "ready") {
+      showToast("新版本已下载，可点击「立即更新」");
+    } else if (updateStatus.value.phase === "failed") {
+      showToast(FeisuoBridge.describeError(updateStatus.value, "下载更新失败"), true);
+    }
+  } catch (e) {
+    const errorMsg = FeisuoBridge.describeError(e, "下载更新失败");
     updateStatus.value = {
       ...updateStatus.value,
       phase: "failed",
@@ -7571,7 +7628,7 @@ async function toggleAutoUpdate() {
     await FeisuoBridge.updateAppConfig({ auto_check_update: localInfo.auto_check_update });
     showToast(
       localInfo.auto_check_update
-        ? "已开启自动检查并下载更新"
+        ? "已开启自动检查更新（发现新版仅提示，不自动下载）"
         : "已关闭自动检查（仍可手动检查更新）"
     );
   } catch (e) {
@@ -8347,16 +8404,28 @@ function getFileIcon(name: string) {
   object-fit: contain;
   display: block;
 }
-.brand-text { font-size: var(--fs-body); font-weight: 700; letter-spacing: 0.02em; }
-.titlebar-status-dot {
+.brand-text { margin: 0; font-size: var(--fs-body); font-weight: 700; letter-spacing: 0.02em; }
+.brand-about-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 3px 8px 3px 4px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--titlebar-fg);
+  cursor: pointer;
+  font: inherit;
+}
+.brand-about-trigger:hover { background: var(--titlebar-hover); }
+.brand-update-dot {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: var(--text-tertiary);
+  background: var(--accent);
   flex-shrink: 0;
 }
-.titlebar-status-dot.online { background: var(--accent); }
-.titlebar-status-dot.error { background: var(--danger); }
 .mini-status-dot.error { background: var(--danger); }
 .device-card-wrap {
   display: flex;
@@ -11809,18 +11878,6 @@ input:checked + .fluent-slider:before {
 /* 失败必须一眼可辨: 用户往往只扫一眼这块, 灰色文字会被直接略过 */
 .update-failed {
   color: var(--danger-text);
-}
-
-.settings-footer-note {
-  margin-top: 18px;
-  padding-top: 14px;
-  border-top: 1px solid var(--border-subtle);
-  font-size: var(--fs-caption);
-  color: var(--text-tertiary);
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  line-height: 1.6;
 }
 
 /* 9. 底部传输进度条（支持非模态可折叠队列） */

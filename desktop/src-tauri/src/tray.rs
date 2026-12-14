@@ -90,7 +90,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let updater = updater.inner().clone();
                 tauri::async_runtime::spawn(async move {
-                    let status = updater.check_and_download(true).await;
+                    let status = updater.check_and_download(true, false).await;
                     info!(
                         "托盘触发检查更新: phase={} message={}",
                         status.phase.as_str(),

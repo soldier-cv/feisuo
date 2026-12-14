@@ -2,6 +2,7 @@
 
 mod autostart;
 mod commands;
+mod desktop_shortcut;
 mod logger;
 mod os_shim;
 // 下面几个守卫只在测试构建里需要(纯静态检查), 放进正式产物会留下
@@ -320,8 +321,10 @@ async fn main() {
             commands::update_app_config,
             commands::get_update_status,
             commands::check_for_update,
+            commands::download_update,
             commands::apply_update,
-            commands::open_update_page
+            commands::open_update_page,
+            commands::manage_desktop_shortcut
         ]);
 
     builder

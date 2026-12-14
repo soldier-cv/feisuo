@@ -54,7 +54,10 @@ MinVersion=10.0.17763
 Name: "chinesesimp"; MessagesFile: "languages\ChineseSimplified.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+; checkedonce：首次安装时默认勾选（询问用户要不要桌面图标），覆盖安装时默认不勾选。
+; 应用内「立即更新」走 /SILENT，沿用同一个默认状态，所以升级不会反复在桌面
+; 生成快捷图标。升级后确实想要桌面图标的用户，去应用内「系统设置」里开启。
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: checkedonce
 
 [Files]
 Source: "..\..\target\release\feisuo-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion

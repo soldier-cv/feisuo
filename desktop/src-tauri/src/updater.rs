@@ -16,12 +16,13 @@
 //! 与 QuickClip 一致 —— 国内直连 Gitee 毫秒级, GitHub 常常超时。
 //! 三级降级: Gitee API → GitHub API → GitHub Releases 页面(跟随 302 读 tag)。
 //!
-//! ## 「自动检查更新」= 检查 **并下载**
+//! ## 「自动检查更新」只检查, 不下载
 //!
-//! 后台调度与手动点击走的是同一条 [`UpdateService::check_and_download`]:
-//! 发现新版本就**静默下载到本地**, 下载完成后界面进入 `ready`, 用户只需
-//! 点一下「立即更新」。设置页的开关文案因此写成「自动检查并下载更新」——
-//! 否则用户会以为关掉下载能省流量, 实际上并没有那个选项。
+//! 后台调度、托盘与手动「检查更新」走 [`UpdateService::check_and_download`]
+//! 且 `download=false`: 发现新版本只进入 `available` 并提示, 不会在后台
+//! 偷下安装包。用户确认后点「下载更新」才走 `download=true` 的真正下载,
+//! 完成后进入 `ready` 待安装。这样关掉自动检查就真的不会联网,
+//! 也不会在未征得同意时占用磁盘与带宽。
 //!
 //! ## 永远不卡死的两条硬约束
 //!
@@ -145,6 +146,8 @@ pub fn current_version() -> String {
 pub enum UpdatePhase {
     Idle,
     Checking,
+    /// 发现新版本但**尚未下载**：自动检查/手动检查的终态，等用户确认下载
+    Available,
     Downloading,
     /// 已下载就绪, 等待用户点「立即更新」
     Ready,
@@ -164,6 +167,7 @@ impl UpdatePhase {
         match self {
             UpdatePhase::Idle => "idle",
             UpdatePhase::Checking => "checking",
+            UpdatePhase::Available => "available",
             UpdatePhase::Downloading => "downloading",
             UpdatePhase::Ready => "ready",
             UpdatePhase::UpToDate => "uptodate",
@@ -194,6 +198,11 @@ pub struct UpdateStatus {
     pub busy: bool,
     /// 是否为标准安装版（true: 安装版; false: 绿色便携版）
     pub is_installed: bool,
+    /// 是否**已知存在可用更新**。标题栏更新徽标的唯一真源。
+    ///
+    /// 只在 `publish` 里集中派生（见其注释），不散落在各终态分支，
+    /// 避免漏掉某条路径导致"有更新却不亮"或"没更新却亮着"。
+    pub update_available: bool,
     /// 单调递增的发布序号。
     ///
     /// ## 为什么必须有它
@@ -228,6 +237,7 @@ impl UpdateStatus {
             release_page: GITEE_RELEASES_PAGE.to_string(),
             busy: false,
             is_installed: is_installed_copy(),
+            update_available: false,
             seq: 0,
             last_checked_at_ms: 0,
         }
@@ -412,11 +422,14 @@ impl UpdateService {
         }
     }
 
-    /// 手动检查(用户点了「检查更新」)。
+    /// 检查更新, 可选是否顺带下载。
     ///
     /// `interactive` 只影响**失败时是否主动弹窗**; 后台静默调度传 false,
     /// 免得一天弹 7 次错误。
-    pub async fn check_and_download(&self, interactive: bool) -> UpdateStatus {
+    /// `download=false`（自动检查 / 手动「检查更新」）发现新版后只进入
+    /// `available` 提示, 绝不偷下; `download=true`（用户点「下载更新」）
+    /// 才真正下载并进入 `ready`。
+    pub async fn check_and_download(&self, interactive: bool, download: bool) -> UpdateStatus {
         let _guard = match self.gate.try_lock() {
             Ok(g) => g,
             Err(_) => {
@@ -537,6 +550,26 @@ impl UpdateService {
                 .await
             }
             Some(release) => {
+                // 只检查不下载：发现新版就到此为止，把"有更新"的事实交给界面,
+                // 由用户明确点「下载更新」才进入下载流程。绝不在这里偷下。
+                if !download {
+                    self.reset_failures().await;
+                    return self
+                        .publish_from(|cur| UpdateStatus {
+                            phase: UpdatePhase::Available,
+                            message: format!("发现新版本 {}，可下载更新", release.tag_name),
+                            latest_version: release.version.clone(),
+                            tag_name: release.tag_name.clone(),
+                            // 还没下载, 绝不能挂安装入口。
+                            pending_path: String::new(),
+                            bytes_received: 0,
+                            bytes_total: 0,
+                            busy: false,
+                            ..cur.clone()
+                        })
+                        .await;
+                }
+
                 // 本地已有**同一版本**的安装包 ⇒ 复用文件，不重复下载。
                 //
                 // 只认版本号相等。版本不同就说明本地那份已经过时（用户上次
@@ -1519,6 +1552,16 @@ impl UpdateService {
     /// 这种写法重新出现 —— 它是静默的，编译通过、运行时只是"卡住"。
     async fn publish(&self, mut status: UpdateStatus) -> UpdateStatus {
         status.seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        // 更新徽标只认"确实拿到过更新版本"这一个事实。集中在这里派生,
+        // 检查/下载/就绪/失败各分支不必各自维护, 也就不会漏路径:
+        //   - 明确已是最新 / 尚未检查 ⇒ 不亮;
+        //   - 一旦 latest_version 有值(发现了新版) ⇒ 亮, 且后续下载进度、
+        //     甚至"发现新版但下载失败"都沿用; 断网那次没有新结论时不改变。
+        if matches!(status.phase, UpdatePhase::Idle | UpdatePhase::UpToDate) {
+            status.update_available = false;
+        } else if !status.latest_version.is_empty() {
+            status.update_available = true;
+        }
         {
             let mut cur = self.status.lock().await;
             if cur.last_checked_at_ms > status.last_checked_at_ms {
@@ -1626,7 +1669,8 @@ impl UpdateService {
                     continue;
                 }
 
-                let status = service.check_and_download(false).await;
+                // 自动检查只探版本号, 不下载安装包。
+                let status = service.check_and_download(false, false).await;
                 // InProgress 不是失败：锁在别人手里，那一轮自己会变成
                 // 已是最新 / 就绪 / 失败。这里再记一次失败，日志就变成
                 // 「正在下载」紧挨着「自动检查更新失败 (0/7)」。
@@ -2117,7 +2161,10 @@ pub fn format_bytes(bytes: u64) -> String {
 fn scheduler_treats_as_ok(phase: UpdatePhase) -> bool {
     matches!(
         phase,
-        UpdatePhase::UpToDate | UpdatePhase::Ready | UpdatePhase::InProgress
+        UpdatePhase::UpToDate
+            | UpdatePhase::Available
+            | UpdatePhase::Ready
+            | UpdatePhase::InProgress
     )
 }
 
@@ -2154,6 +2201,7 @@ mod tests {
     #[test]
     fn overlapping_check_is_not_a_failure() {
         assert!(scheduler_treats_as_ok(UpdatePhase::UpToDate));
+        assert!(scheduler_treats_as_ok(UpdatePhase::Available));
         assert!(scheduler_treats_as_ok(UpdatePhase::Ready));
         assert!(
             scheduler_treats_as_ok(UpdatePhase::InProgress),

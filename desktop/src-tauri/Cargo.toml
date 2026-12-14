@@ -49,7 +49,8 @@ windows = { version = "0.61", features = [
     "Win32_System_Threading",
     # GetLogicalDrives / GetDriveTypeW / GetVolumeInformationW / GetDiskFreeSpaceExW
     "Win32_Storage_FileSystem",
-    # CF_HDROP / CF_DIB / CF_UNICODETEXT 常量在 Ole 模块
+    # CF_HDROP / CF_DIB / CF_UNICODETEXT 常量在 Ole 模块；DROPFILES 结构
     "Win32_System_Ole",
-    # DROPFILES 结构
+    # IShellLinkW / IPersistFile 创建 .lnk 所需的 COM 基础设施
+    "Win32_System_Com",
 ] }

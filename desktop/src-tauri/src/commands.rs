@@ -1731,18 +1731,31 @@ pub async fn get_update_status(
     Ok(updater.status().await)
 }
 
-/// 检查更新并自动下载。
+/// 检查更新（默认**不下载**）。
 ///
 /// `interactive` 传 true 时失败会额外弹提示 —— 手动点击才需要,
 /// 后台静默调度必须安静失败, 否则拔网线时一天弹 7 次错误。
+/// `download` 仅由「下载更新」入口传 true；检查与自动检查都只探版本号。
 #[tauri::command]
 pub async fn check_for_update(
     interactive: Option<bool>,
+    download: Option<bool>,
     updater: State<'_, Arc<UpdateService>>,
 ) -> Result<UpdateStatus, String> {
     let interactive = interactive.unwrap_or(true);
-    // 后台调度同样会走到这里, 靠 gate 串行化避免并发下载同一份更新包
-    Ok(updater.check_and_download(interactive).await)
+    let download = download.unwrap_or(false);
+    Ok(updater.check_and_download(interactive, download).await)
+}
+
+/// 下载更新（用户确认后才会调用）。
+///
+/// 与 `check_for_update` 分开, 让"检查"和"下载"在命令边界上就无法混同：
+/// 自动调度与托盘检查都走前者, 只有界面上的「下载更新」走这里。
+#[tauri::command]
+pub async fn download_update(
+    updater: State<'_, Arc<UpdateService>>,
+) -> Result<UpdateStatus, String> {
+    Ok(updater.check_and_download(true, true).await)
 }
 
 /// 应用已下载的更新: 换名接力 → 拉起新版本 → 退出当前实例。
@@ -1766,6 +1779,19 @@ pub async fn apply_update(
 pub fn open_update_page(url: Option<String>) -> Result<bool, String> {
     crate::updater::open_release_page(url.as_deref().unwrap_or(""))?;
     Ok(true)
+}
+
+/// 读取或设置桌面快捷方式（仅当前用户桌面）。
+///
+/// `enabled=None` 只查询当前是否已有飞梭创建的快捷方式；
+/// `Some(true)` 创建，`Some(false)` 移除。安装包只在首次安装时询问，
+/// 升级后想改图标走这里，不再让安装包反复往桌面写快捷方式。
+#[tauri::command]
+pub fn manage_desktop_shortcut(enabled: Option<bool>) -> Result<bool, String> {
+    match enabled {
+        Some(on) => crate::desktop_shortcut::set_desktop_shortcut(on),
+        None => crate::desktop_shortcut::is_desktop_shortcut_present(),
+    }
 }
 
 /// 本机受限只读文件预览结果（FS-16）。

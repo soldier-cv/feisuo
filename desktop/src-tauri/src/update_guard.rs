@@ -100,10 +100,11 @@ fn update_pipeline_must_be_fully_wired() {
     let bridge = read(&ui_src().join("api").join("feisuoBridge.ts"));
     let app = read(&ui_src().join("App.vue"));
 
-    // 1) 四个命令: 查状态 / 检查 / 应用 / 兜底下载页, 缺一不可
+    // 1) 五个命令: 查状态 / 检查(只探版本) / 下载 / 应用 / 兜底下载页, 缺一不可
     for cmd in [
         "get_update_status",
         "check_for_update",
+        "download_update",
         "apply_update",
         "open_update_page",
     ] {
@@ -151,13 +152,14 @@ fn update_pipeline_must_be_fully_wired() {
         "更新状态事件必须真的写进 updateStatus —— 只订阅不赋值等于没接"
     );
 
-    // 4) 界面必须有可点的入口
+    // 4) 界面必须有可点的入口（检查操作已收敛到 AboutModal 组件）
+    let about_modal = read(&ui_src().join("components").join("AboutModal.vue"));
     assert!(
         app.contains("function checkForUpdate(") && app.contains("function applyUpdate("),
         "App.vue 缺少 checkForUpdate / applyUpdate 处理函数"
     );
     assert!(
-        app.contains("@click=\"applyUpdate\""),
+        app.contains("@apply-update=\"applyUpdate\"") || app.contains("@click=\"applyUpdate\""),
         "「立即更新」按钮必须绑定 applyUpdate —— 下载完了却点不动"
     );
 
@@ -1977,9 +1979,11 @@ fn last_check_time_and_anti_stuck_must_be_wired() {
     );
 
     // 4) 界面: 显示「上次检查」+ 丢弃旧快照 + 看门狗
+    //    「上次检查」已随更新操作收敛到 AboutModal，从 App.vue 传入。
+    let about_modal = read(&ui_src().join("components").join("AboutModal.vue"));
     assert!(
-        app.contains("上次检查：") && app.contains("lastCheckedText"),
-        "设置页没有「上次检查」文案"
+        about_modal.contains("上次检查") && app.contains("lastCheckedText"),
+        "「关于 / 更新」里没有「上次检查」文案"
     );
     assert!(
         app.contains("s.seq < updateStatus.value.seq"),
@@ -2224,9 +2228,9 @@ fn local_package_must_not_impersonate_a_check_result() {
     );
 
     // 6) 界面在失败态也要给出安装入口（后端把 pending_path 带出来了）。
-    let app = read(&ui_src().join("App.vue"));
+    let about_modal = read(&ui_src().join("components").join("AboutModal.vue"));
     assert!(
-        app.contains("updateStatus.phase === 'failed' && updateStatus.pendingPath"),
+        about_modal.contains("updateStatus.phase === 'failed' && updateStatus.pendingPath"),
         "失败态下没有渲染「安装已下载的版本」按钮 —— 后端说可以装，界面却不给入口"
     );
 
