@@ -36,6 +36,8 @@ pub struct LocalDeviceInfo {
     pub app_version: String,
     /// 是否后台静默检查更新
     pub auto_check_update: bool,
+    /// 安装/升级时是否自动创建桌面图标（偏好，供安装器读取）
+    pub create_desktop_shortcut: bool,
     /// 来源网段白名单（CIDR）。**空 = 接受任何来源**。
     ///
     /// 设置页要能**读回已保存的值**，否则用户存完刷新就看到空的，
@@ -176,6 +178,7 @@ pub async fn get_local_info(state: State<'_, AppState>) -> Result<LocalDeviceInf
         trusted_count,
         app_version: crate::updater::current_version(),
         auto_check_update: cfg.auto_check_update,
+        create_desktop_shortcut: cfg.create_desktop_shortcut,
         allowed_peer_subnets: cfg.allowed_peer_subnets.clone(),
         max_concurrent_transfers: cfg.max_concurrent_transfers,
         discovery_interval_secs: cfg.discovery_interval_secs,
@@ -1692,6 +1695,13 @@ pub async fn update_app_config(
     if let Some(v) = patch.get("auto_check_update").and_then(|v| v.as_bool()) {
         next.auto_check_update = v;
     }
+    // 安装偏好：这是应用与安装器之间的约定，程序运行时不建也不删图标。
+    let shortcut_pref = patch
+        .get("create_desktop_shortcut")
+        .and_then(|v| v.as_bool());
+    if let Some(v) = shortcut_pref {
+        next.create_desktop_shortcut = v;
+    }
 
     // 必须保存到引擎实际使用的数据目录, 不能用 resolve_app_dir() 再猜一次:
     // Android 宿主是显式注入目录的, 这里猜会写回错误位置。
@@ -1699,8 +1709,16 @@ pub async fn update_app_config(
     let app_dir = state.engine.app_dir.clone();
     next.save_in(&app_dir).map_err(|e| e.to_string())?;
     let new_level = next.log_level.clone();
+    let new_shortcut_pref = next.create_desktop_shortcut;
     *cfg = next;
     drop(cfg);
+
+    // 把安装偏好镜像到安装目录的标记文件，供提权的安装器读取（绕开
+    // 提权后 HKCU / %LOCALAPPDATA% 指向管理员 profile 的差异）。
+    // 绿色版/无权限时静默跳过，不影响本次配置保存。
+    if shortcut_pref.is_some() {
+        crate::desktop_shortcut::write_install_shortcut_pref(new_shortcut_pref);
+    }
 
     // 日志级别立即生效, 无需重启
     crate::logger::set_level(&new_level);
@@ -1779,19 +1797,6 @@ pub async fn apply_update(
 pub fn open_update_page(url: Option<String>) -> Result<bool, String> {
     crate::updater::open_release_page(url.as_deref().unwrap_or(""))?;
     Ok(true)
-}
-
-/// 读取或设置桌面快捷方式（仅当前用户桌面）。
-///
-/// `enabled=None` 只查询当前是否已有飞梭创建的快捷方式；
-/// `Some(true)` 创建，`Some(false)` 移除。安装包只在首次安装时询问，
-/// 升级后想改图标走这里，不再让安装包反复往桌面写快捷方式。
-#[tauri::command]
-pub fn manage_desktop_shortcut(enabled: Option<bool>) -> Result<bool, String> {
-    match enabled {
-        Some(on) => crate::desktop_shortcut::set_desktop_shortcut(on),
-        None => crate::desktop_shortcut::is_desktop_shortcut_present(),
-    }
 }
 
 /// 本机受限只读文件预览结果（FS-16）。

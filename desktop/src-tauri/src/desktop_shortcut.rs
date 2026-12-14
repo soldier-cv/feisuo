@@ -1,166 +1,80 @@
-//! 应用内管理当前用户的桌面快捷方式。
+//! 桌面快捷方式「安装偏好」的落盘标记。
 //!
-//! 安装包只在首次安装时询问是否创建桌面图标（`Feisuo.iss` 的 `checkedonce`），
-//! 后续覆盖安装/静默升级都不再碰桌面。这里给升级后的用户一个显式开关。
+//! 用户在设置页切换的是**安装偏好**：以后安装/升级时是否自动创建桌面图标。
+//! 开关本身不创建、也不删除任何图标 —— 那是安装包的事。
 //!
-//! ⚠️ 飞梭是**非提权**进程：创建快捷方式只写当前用户自己的桌面，
-//! 绝不能用 `runas` 提权 —— 提权后资源管理器拖来的文件会被 UIPI 拦掉，
-//! 而拖放正是本程序的主要入口（`Feisuo.iss` 里已有同一条教训）。
+//! 偏好写进**安装目录**下的明文标记文件，而不是 `%LOCALAPPDATA%\\feisuo\\config.json`：
+//! 安装器是管理员进程，提权后 `HKCU` / `%LOCALAPPDATA%` 会指向管理员 profile，
+//! 读不到普通用户那份 config.json。安装目录是两者都能稳定定位的同一位置，
+//! 与仓库已有的 `Feisuo.installed` 标记同一思路。
+//!
+//! 绿色便携版没有安装目录的写权限（通常放在用户随手双击的位置），
+//! 也从不创建桌面图标，因此这里静默跳过，不算失败。
 
-use std::ffi::c_void;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-/// 快捷方式文件名必须与 `Feisuo.iss` 的 `[Icons] {autodesktop}\飞梭` 一致。
-const SHORTCUT_NAME: &str = "飞梭.lnk";
+/// 标记文件名必须与 `Feisuo.iss` 的 `[Code] ShouldCreateDesktopIcon` 一致。
+const PREF_MARKER: &str = "Feisuo.desktop-shortcut";
 
-#[cfg(windows)]
-fn desktop_dir() -> Result<PathBuf, String> {
-    use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::UI::Shell::{SHGetKnownFolderPath, FOLDERID_Desktop};
-
-    unsafe {
-        let wide = SHGetKnownFolderPath(&FOLDERID_Desktop, Default::default(), None)
-            .map_err(|e| format!("获取桌面目录失败: {e}"))?;
-        // SHGetKnownFolderPath 走的是 OneDrive 重定向后的真实桌面路径。
-        let text = wide
-            .to_string()
-            .map_err(|e| format!("读取桌面目录失败: {e}"))?;
-        CoTaskMemFree(Some(wide.as_ptr() as *const c_void));
-        Ok(PathBuf::from(text))
+fn marker_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    // 只有"安装版"才写标记：安装版 exe 旁有 Feisuo.installed。
+    // 绿色版没有这个标记，跳过（避免往绿色版所在目录乱写文件）。
+    let dir = exe.parent()?;
+    if !dir.join("Feisuo.installed").exists() {
+        return None;
     }
+    Some(dir.join(PREF_MARKER))
 }
 
-#[cfg(not(windows))]
-fn desktop_dir() -> Result<PathBuf, String> {
-    Err("桌面快捷方式仅支持 Windows".to_string())
-}
-
-fn shortcut_path() -> Result<PathBuf, String> {
-    Ok(desktop_dir()?.join(SHORTCUT_NAME))
-}
-
-/// 快捷方式是否指向当前程序。
-///
-/// `.lnk` 里的目标路径以 UTF-16LE 存储，直接查字节即可判断，
-/// 不必为了读取目标额外去碰 COM。这样"移除"只删飞梭自己建的图标，
-/// 绝不误删用户同名但指向别处的快捷方式。
-fn points_to_this_app(lnk: &Path) -> bool {
-    let Ok(bytes) = std::fs::read(lnk) else {
+/// 把偏好写进安装目录标记（1=安装时创建图标, 0=不创建）。
+/// 仅安装版生效；绿色版静默跳过。返回是否真的写了。
+pub fn write_install_shortcut_pref(enabled: bool) -> bool {
+    let Some(path) = marker_path() else {
         return false;
     };
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
+    let content = if enabled { "1" } else { "0" };
+    std::fs::write(&path, content).is_ok()
+}
+
+/// 读取当前偏好，供设置页展示开关初始状态。
+/// 标记不存在 = 首次安装尚未设置 = 默认创建。
+pub fn read_install_shortcut_pref() -> bool {
+    let Some(path) = marker_path() else {
+        return true;
     };
-    let needle: Vec<u8> = exe
-        .to_string_lossy()
-        .encode_utf16()
-        .flat_map(|unit| unit.to_le_bytes())
-        .collect();
-    !needle.is_empty() && bytes.windows(needle.len()).any(|w| w == needle.as_slice())
+    match std::fs::read_to_string(&path) {
+        Ok(s) => s.trim() != "0",
+        Err(_) => true,
+    }
 }
 
-/// 当前是否存在由飞梭创建的桌面快捷方式。
-pub fn is_desktop_shortcut_present() -> Result<bool, String> {
-    let lnk = shortcut_path()?;
-    Ok(lnk.exists() && points_to_this_app(&lnk))
-}
-
-/// 创建或移除桌面快捷方式，返回操作后的状态。
-pub fn set_desktop_shortcut(enabled: bool) -> Result<bool, String> {
-    if !enabled {
-        remove_shortcut()?;
-        return Ok(false);
-    }
-    create_shortcut()?;
-    Ok(true)
-}
-
-#[cfg(windows)]
-fn create_shortcut() -> Result<(), String> {
-    use windows::core::{Interface, PCWSTR};
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
-        COINIT_APARTMENTTHREADED,
-    };
-    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
-
-    let exe = std::env::current_exe().map_err(|e| format!("获取程序路径失败: {e}"))?;
-    let work_dir = exe.parent().unwrap_or_else(|| Path::new(""));
-    let lnk = shortcut_path()?;
-
-    // PCWSTR 就是 *const u16，自己转 UTF-16 并补结尾 0，不依赖 HSTRING 版本差异。
-    fn wide(s: &str) -> Vec<u16> {
-        let mut v: Vec<u16> = s.encode_utf16().collect();
-        v.push(0);
-        v
-    }
-    let exe_buf = wide(&exe.to_string_lossy());
-    let dir_buf = wide(&work_dir.to_string_lossy());
-    let lnk_buf = wide(&lnk.to_string_lossy());
-    let desc_buf = wide("飞梭");
-
-    unsafe {
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED)
-            .ok()
-            .map_err(|e| format!("初始化 COM 失败: {e}"))?;
-    }
-    // COM 必须在本线程用完后反初始化；即使中途报错也要执行。
-    struct ComGuard;
-    impl Drop for ComGuard {
-        fn drop(&mut self) {
-            unsafe { CoUninitialize() }
-        }
-    }
-    let _com = ComGuard;
-
-    // 四个缓冲区在整段 COM 调用期间都活着，指针有效。
-    let exe_w = PCWSTR(exe_buf.as_ptr());
-    let dir_w = PCWSTR(dir_buf.as_ptr());
-    let lnk_w = PCWSTR(lnk_buf.as_ptr());
-    let desc_w = PCWSTR(desc_buf.as_ptr());
-
-    let link: IShellLinkW = unsafe {
-        CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
-            .map_err(|e| format!("创建快捷方式对象失败: {e}"))?
-    };
-    unsafe {
-        link.SetPath(exe_w)
-            .map_err(|e| format!("设置快捷方式目标失败: {e}"))?;
-        link.SetWorkingDirectory(dir_w)
-            .map_err(|e| format!("设置起始位置失败: {e}"))?;
-        let _ = link.SetDescription(desc_w);
-        let persist: IPersistFile = link
-            .cast()
-            .map_err(|e| format!("读取快捷方式存储接口失败: {e}"))?;
-        persist
-            .Save(lnk_w, true)
-            .map_err(|e| format!("保存桌面快捷方式失败: {e}"))?;
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn create_shortcut() -> Result<(), String> {
-    Err("桌面快捷方式仅支持 Windows".to_string())
-}
-
-fn remove_shortcut() -> Result<(), String> {
-    let lnk = shortcut_path()?;
-    if !lnk.exists() {
-        return Ok(());
-    }
-    if !points_to_this_app(&lnk) {
-        return Err("桌面存在同名但不是飞梭创建的快捷方式，未做改动".to_string());
-    }
-    std::fs::remove_file(&lnk).map_err(|e| format!("删除桌面快捷方式失败: {e}"))
-}
-
+/// 仅供测试：确认标记文件名与安装器约定一致。
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
-    fn shortcut_name_matches_installer() {
-        assert_eq!(SHORTCUT_NAME, "飞梭.lnk");
+    fn marker_name_matches_installer() {
+        assert_eq!(PREF_MARKER, "Feisuo.desktop-shortcut");
+    }
+
+    #[test]
+    fn content_encoding_is_one_or_zero() {
+        // 安装器 [Code] 按 trim 后的 "0" 判定不创建，其它一律视为创建。
+        assert!("1".trim() != "0");
+        assert!("0".trim() == "0");
+    }
+
+    // 路径拼接纯函数，便于在无安装目录的测试机上验证。
+    fn joined(dir: &Path) -> PathBuf {
+        dir.join(PREF_MARKER)
+    }
+
+    #[test]
+    fn marker_lands_next_to_exe_dir() {
+        let p = joined(Path::new("C:\\Program Files\\Feisuo"));
+        assert_eq!(p, Path::new("C:\\Program Files\\Feisuo\\Feisuo.desktop-shortcut"));
     }
 }

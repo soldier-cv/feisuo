@@ -18,6 +18,8 @@ export interface LocalDeviceInfo {
   app_version: string;
   /** 是否后台静默检查更新 */
   auto_check_update: boolean;
+  /** 安装/升级时是否自动创建桌面图标 */
+  create_desktop_shortcut: boolean;
   /**
    * 来源网段白名单（CIDR）。**空数组 = 接受任何来源**。
    *
@@ -706,6 +708,7 @@ export class FeisuoBridge {
         trusted_count: 1,
         app_version: "0.1.0",
         auto_check_update: true,
+        create_desktop_shortcut: true,
         // 浏览器预览态：给一个合理的示例值，让设置页那段 UI 能被看到
         allowed_peer_subnets: ["192.168.31.0/24"],
       };
@@ -1565,6 +1568,8 @@ export class FeisuoBridge {
     theme?: "dark" | "light";
     receive_dir?: string;
     auto_check_update?: boolean;
+    /** 安装/升级时是否自动创建桌面图标 */
+    create_desktop_shortcut?: boolean;
     /**
      * 来源网段白名单。**空数组 = 不限制**。
      *
@@ -1646,18 +1651,6 @@ export class FeisuoBridge {
   static async openUpdatePage(url?: string): Promise<boolean> {
     if (notInTauri()) return true;
     return invokeSafe<boolean>("open_update_page", { url: url ?? null });
-  }
-
-  /** 查询当前是否存在飞梭创建的桌面快捷方式 */
-  static async getDesktopShortcut(): Promise<boolean> {
-    if (notInTauri()) return false;
-    return invokeSafe<boolean>("manage_desktop_shortcut", { enabled: null });
-  }
-
-  /** 创建或移除桌面快捷方式，返回操作后的状态 */
-  static async setDesktopShortcut(enabled: boolean): Promise<boolean> {
-    if (notInTauri()) return enabled;
-    return invokeSafe<boolean>("manage_desktop_shortcut", { enabled });
   }
 
   /** 更新状态变化 (检查中 / 下载进度 / 就绪 / 失败) */

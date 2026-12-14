@@ -54,9 +54,9 @@ MinVersion=10.0.17763
 Name: "chinesesimp"; MessagesFile: "languages\ChineseSimplified.isl"
 
 [Tasks]
-; checkedonce：首次安装时默认勾选（询问用户要不要桌面图标），覆盖安装时默认不勾选。
-; 应用内「立即更新」走 /SILENT，沿用同一个默认状态，所以升级不会反复在桌面
-; 生成快捷图标。升级后确实想要桌面图标的用户，去应用内「系统设置」里开启。
+; 首次安装：向导里询问是否创建桌面图标，默认勾选。
+; 覆盖安装/静默升级：本任务不再决定图标，改由 [Code] ShouldCreateDesktopIcon
+; 读取应用写入安装目录的安装偏好标记；未设置过（老版本升级）则沿用不创建。
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: checkedonce
 
 [Files]
@@ -65,7 +65,7 @@ Source: "Feisuo.installed"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon; Check: ShouldCreateDesktopIcon
 
 [Registry]
 ; 若此前已开启自启（注册表已有 Run 键），覆盖安装时无缝更新指向当前安装目录
@@ -101,6 +101,29 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=
 function HasAutoStartValue: Boolean;
 begin
   Result := RegValueExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Feisuo');
+end;
+
+{ 是否创建桌面图标。首次安装时安装目录里没有偏好标记，交给向导的 desktopicon
+  任务决定；覆盖安装时读取应用写下的标记（1=创建, 0=不创建）。老版本升级没有
+  标记，默认不创建，避免反复在桌面堆图标。文件名必须与 desktop_shortcut.rs 一致。 }
+function ShouldCreateDesktopIcon: Boolean;
+var
+  Marker: String;
+  Lines: TStringList;
+begin
+  Marker := AddBackslash(ExpandConstant('{app}')) + 'Feisuo.desktop-shortcut';
+  if not FileExists(Marker) then
+  begin
+    Result := True;
+    Exit;
+  end;
+  Lines := TStringList.Create;
+  try
+    Lines.LoadFromFile(Marker);
+    Result := Trim(Lines.Text) <> '0';
+  finally
+    Lines.Free;
+  end;
 end;
 
 procedure TaskKillFeisuo;

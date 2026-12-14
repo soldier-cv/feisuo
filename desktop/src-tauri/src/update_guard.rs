@@ -153,7 +153,6 @@ fn update_pipeline_must_be_fully_wired() {
     );
 
     // 4) 界面必须有可点的入口（检查操作已收敛到 AboutModal 组件）
-    let about_modal = read(&ui_src().join("components").join("AboutModal.vue"));
     assert!(
         app.contains("function checkForUpdate(") && app.contains("function applyUpdate("),
         "App.vue 缺少 checkForUpdate / applyUpdate 处理函数"

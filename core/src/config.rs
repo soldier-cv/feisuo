@@ -15,6 +15,9 @@ fn default_discovery_bind() -> String { "0.0.0.0".to_string() }
 fn default_transfer_bind() -> String { "0.0.0.0".to_string() }
 fn default_approval_timeout() -> u64 { 60 }
 fn default_auto_check_update() -> bool { true }
+/// 安装/升级时是否自动创建桌面图标。默认创建（保持既有安装体验）。
+/// 该字段由桌面端宿主读写, core 本身不消费它。
+fn default_create_desktop_shortcut() -> bool { true }
 fn default_max_concurrent_transfers() -> u32 { 3 }
 /// 发现信标默认间隔（秒）。
 ///
@@ -140,6 +143,10 @@ pub struct AppConfig {
     /// 该字段由桌面端宿主读写, core 本身不消费它。
     #[serde(default = "default_auto_check_update")]
     pub auto_check_update: bool,
+    /// 安装/升级时是否自动创建桌面图标（桌面端偏好）。
+    /// 仅供安装器读取，程序运行时不创建也不删除任何图标。
+    #[serde(default = "default_create_desktop_shortcut")]
+    pub create_desktop_shortcut: bool,
     /// 最大并发传输任务数，默认 3，取值范围 1..=10
     #[serde(default = "default_max_concurrent_transfers")]
     pub max_concurrent_transfers: u32,
@@ -178,6 +185,7 @@ impl Default for AppConfig {
             transfer_bind: default_transfer_bind(),
             theme: "dark".to_string(),
             auto_check_update: default_auto_check_update(),
+            create_desktop_shortcut: default_create_desktop_shortcut(),
             max_concurrent_transfers: default_max_concurrent_transfers(),
             discovery_interval_secs: default_discovery_interval(),
             approval_timeout_secs: default_approval_timeout(),

@@ -323,8 +323,7 @@ async fn main() {
             commands::check_for_update,
             commands::download_update,
             commands::apply_update,
-            commands::open_update_page,
-            commands::manage_desktop_shortcut
+            commands::open_update_page
         ]);
 
     builder

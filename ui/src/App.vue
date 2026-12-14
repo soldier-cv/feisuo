@@ -1794,8 +1794,7 @@
 
               <div class="setting-item-block">
                 <div class="setting-desc-text">
-                  <strong title="开启后启动时和每 30 分钟检查一次新版本，发现新版只提示，不会自动下载">自动检查更新</strong>
-                  <span class="setting-sub-hint">发现新版本仅提示，不会在后台下载；确认后到「关于 / 更新」里下载安装。</span>
+                  <strong>自动检查更新</strong>
                 </div>
                 <label class="fluent-switch">
                   <input aria-label="自动检查更新" type="checkbox" v-model="localInfo.auto_check_update" @change="toggleAutoUpdate" />
@@ -1817,14 +1816,13 @@
 
               <div class="setting-item-block">
                 <div class="setting-desc-text">
-                  <strong>桌面快捷方式</strong>
-                  <span class="setting-sub-hint">在桌面创建或移除「飞梭」图标；升级不会自动创建</span>
+                  <strong>安装时创建桌面图标</strong>
                 </div>
                 <label class="fluent-switch">
                   <input
-                    aria-label="桌面快捷方式"
+                    aria-label="安装时创建桌面图标"
                     type="checkbox"
-                    v-model="desktopShortcutEnabled"
+                    v-model="localInfo.create_desktop_shortcut"
                     @change="toggleDesktopShortcut"
                   />
                   <span class="fluent-slider"></span>
@@ -2830,6 +2828,7 @@ const localInfo = reactive<LocalDeviceInfo>({
   trusted_count: 0,
   app_version: "",
   auto_check_update: true,
+  create_desktop_shortcut: true,
   // 初始空数组 = 未限制。等 `loadLocalInfo()` 拿到真值再覆盖。
   allowed_peer_subnets: [],
 });
@@ -3085,17 +3084,13 @@ function closeAbout() {
   aboutOpen.value = false;
 }
 
-const desktopShortcutEnabled = ref(false);
-
 async function toggleDesktopShortcut() {
-  const desired = desktopShortcutEnabled.value;
+  const desired = localInfo.create_desktop_shortcut;
   try {
-    const actual = await FeisuoBridge.setDesktopShortcut(desired);
-    desktopShortcutEnabled.value = actual;
-    showToast(desired ? "已创建桌面快捷方式" : "已移除桌面快捷方式");
+    await FeisuoBridge.updateAppConfig({ create_desktop_shortcut: desired });
   } catch (e) {
-    desktopShortcutEnabled.value = !desired;
-    showToast(FeisuoBridge.describeError(e, "设置桌面快捷方式失败"), true);
+    localInfo.create_desktop_shortcut = !desired;
+    showToast(FeisuoBridge.describeError(e, "保存设置失败"), true);
   }
 }
 
@@ -4869,12 +4864,6 @@ function historyStatusText(status: string): string {
 
 async function loadSettingsData() {
   await Promise.all([loadLocalInfo(), loadTransferHistory()]);
-  // 用户可能在资源管理器里手动删过图标，切回设置页时重新核对真实状态。
-  try {
-    desktopShortcutEnabled.value = await FeisuoBridge.getDesktopShortcut();
-  } catch {
-    // 读不到就保持原样，不把一次查询失败当成用户关掉了开关。
-  }
 }
 
 async function loadTrustedDevices() {
@@ -7628,7 +7617,7 @@ async function toggleAutoUpdate() {
     await FeisuoBridge.updateAppConfig({ auto_check_update: localInfo.auto_check_update });
     showToast(
       localInfo.auto_check_update
-        ? "已开启自动检查更新（发现新版仅提示，不自动下载）"
+        ? "已开启自动检查更新"
         : "已关闭自动检查（仍可手动检查更新）"
     );
   } catch (e) {
