@@ -94,6 +94,28 @@ fn shared_discovery_port() -> u16 {
     *PORT.get_or_init(|| free_port())
 }
 
+/// 等到目标文件里真有内容再返回。
+///
+/// 接收端为避免覆盖同名文件，会先用 `create_new` 在最终路径占一个 **0 字节**
+/// 空文件，传输完成后才把暂存文件 `rename` 过来替换它。于是 `path.exists()`
+/// 在传输刚开始就为真 —— 单看它会在 CI 这种慢机器上撞进"占位已完成、
+/// rename 还没发生"的窗口，读到一个空文件（实测 CI 上 `assert_eq` 拿到
+/// `left: []`）。等待条件必须是**内容就绪**，而不只是文件存在。
+///
+/// `min_len` 传预期字节数；只想等"非空"传 1。
+async fn wait_for_file_content(path: &std::path::Path, min_len: u64) {
+    let deadline = std::time::Instant::now() + SETTLE_TIMEOUT;
+    loop {
+        let ready = std::fs::metadata(path)
+            .map(|m| m.len() >= min_len)
+            .unwrap_or(false);
+        if ready || std::time::Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 impl Node {
     /// 构造节点; `listen` 为 true 时同时拉起 TCP 传输服务
     async fn spawn(tag: &str, listen: bool) -> Node {
@@ -1232,10 +1254,7 @@ async fn test_browse_navigates_subdirectories() {
 
     // 落盘会重建子目录结构
     let got = a.inbox().join("2026").join("报表").join("1月.csv");
-    let deadline = std::time::Instant::now() + SETTLE_TIMEOUT;
-    while !got.exists() && std::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(80)).await;
-    }
+    wait_for_file_content(&got, 1200).await;
     assert!(
         got.exists(),
         "子目录文件未落盘; a 收件箱当前内容: {:?}",
@@ -1279,10 +1298,8 @@ async fn test_sender_preserves_relative_structure_when_asked() {
     // 两级结构都要被重建
     let got1 = b.inbox().join("docs").join("one.txt");
     let got2 = b.inbox().join("docs").join("deep").join("two.txt");
-    let deadline = std::time::Instant::now() + SETTLE_TIMEOUT;
-    while !(got1.exists() && got2.exists()) && std::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(80)).await;
-    }
+    wait_for_file_content(&got1, 1).await;
+    wait_for_file_content(&got2, 1).await;
     assert!(
         got1.exists(),
         "一级相对路径未落盘; b 收件箱: {:?}",
@@ -1445,10 +1462,7 @@ async fn test_pull_to_dest_subpath_dedups_inside_that_dir() {
         .expect("带落点的取回应被受理");
 
     let dedup = dir.join("report (1).csv");
-    let deadline = std::time::Instant::now() + SETTLE_TIMEOUT;
-    while !dedup.exists() && std::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(80)).await;
-    }
+    wait_for_file_content(&dedup, 1).await;
 
     assert!(
         dedup.exists(),
