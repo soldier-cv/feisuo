@@ -104,6 +104,16 @@
   --success-solid: #0f884c;
   --success-solid-hover: #0c7842;
 
+  /* ---- 穿梭流光箭头令牌 ---- */
+  --shuttle-beam-start: #0c5942;
+  --shuttle-beam-mid: #128c64;
+  --shuttle-beam-end: #20b484;
+  --shuttle-beam-sheen: rgba(255, 255, 255, 0.46);
+  --shuttle-beam-glow: rgba(56, 201, 150, 0.42);
+  --shuttle-beam-fg: #ffffff;
+  --shuttle-beam-pill-bg: #083d2c;
+  --shuttle-beam-border: rgba(133, 235, 208, 0.55);
+
   /* ---- 标题栏 ---- */
   --titlebar-bg: #111413;
   --titlebar-fg: #edf2ef;
@@ -219,6 +229,16 @@
   --success-border: rgba(31, 110, 66, 0.3);
   --success-solid: #006c4c;
   --success-solid-hover: #00583e;
+
+  /* ---- 穿梭流光箭头令牌 (浅色主题深翡翠高对比) ---- */
+  --shuttle-beam-start: #005239;
+  --shuttle-beam-mid: #006c4c;
+  --shuttle-beam-end: #0f8e64;
+  --shuttle-beam-sheen: rgba(255, 255, 255, 0.42);
+  --shuttle-beam-glow: rgba(0, 108, 76, 0.34);
+  --shuttle-beam-fg: #ffffff;
+  --shuttle-beam-pill-bg: #003d2b;
+  --shuttle-beam-border: rgba(0, 108, 76, 0.55);
 
   --titlebar-bg: #f4f7f5;
   --titlebar-fg: #171d1a;
@@ -408,8 +428,10 @@ button:active:disabled,
     opacity: 0.6;
   }
   .spinning,
-  .ph-spin {
-    animation: none;
+  .ph-spin,
+  .shuttle-op-button::before,
+  .shuttle-chevron-track {
+    animation: none !important;
   }
   .toast-fade-enter-active,
   .toast-fade-leave-active {

@@ -1,7 +1,11 @@
 <template>
   <div v-if="visibleCount > 0 || selectedCount > 0" class="shuttle-selection-bar">
-    <span class="selection-summary-text" :title="summaryText">
-      {{ selectedCount > 0 ? summaryText : `共 ${visibleCount} 项` }}
+    <span class="selection-summary-text" :title="selectedCount > 0 ? summaryText : '单击选中 · Ctrl+单击多选 · 双击打开文件夹'">
+      <template v-if="selectedCount > 0">{{ summaryText }}</template>
+      <template v-else>
+        共 {{ visibleCount }} 项
+        <span class="selection-hint-inline">· 单击选中 · 双击打开</span>
+      </template>
     </span>
     <div class="selection-batch-actions">
       <button
@@ -68,6 +72,14 @@ defineEmits<{
   text-overflow: ellipsis;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
+}
+.selection-hint-inline {
+  color: var(--text-tertiary);
+}
+@container (max-width: 320px) {
+  .selection-hint-inline {
+    display: none;
+  }
 }
 .selection-batch-actions {
   display: inline-flex;

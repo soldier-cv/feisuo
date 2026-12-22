@@ -274,10 +274,14 @@ try {
   const interact = await evalJs(`(async () => {
     const wait = (ms) => new Promise(r => setTimeout(r, ms));
     const leftPane = document.querySelectorAll('.shuttle-side-pane')[0];
-    // 1) 点选 1 个文件夹 + 1 个文件，验证选择汇总条出现且不把目录自身大小计入总量
+    // 1) 验证 Windows 式交互：普通单击仅选中单行；Ctrl+单击 切换多选并汇总（目录不计入自身大小）
     const rows = leftPane.querySelectorAll('.shuttle-file-line:not(.is-skeleton)');
     rows[0]?.click();
+    await wait(80);
     rows[3]?.click();
+    await wait(80);
+    const singleSelectedCount = leftPane.querySelectorAll('.shuttle-file-line.is-selected').length;
+    rows[0]?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true }));
     await wait(120);
     const summaryText = leftPane.querySelector('.selection-summary-text')?.textContent?.trim() || '';
     const selectedCount = leftPane.querySelectorAll('.shuttle-file-line.is-selected').length;
@@ -312,10 +316,11 @@ try {
     const crumbs = [...leftPane.querySelectorAll('.crumb-item')].map(el => el.textContent.trim());
     const subOverflow = leftPane.scrollWidth > leftPane.clientWidth + 1;
 
-    return { summaryText, selectedCount, emptyTip, restoredCount, starred, previewOpen, previewText, crumbs, subOverflow };
+    return { singleSelectedCount, summaryText, selectedCount, emptyTip, restoredCount, starred, previewOpen, previewText, crumbs, subOverflow };
   })()`);
 
-  assert(interact.selectedCount === 2, `[交互] 应选中 2 项，实际 ${interact.selectedCount}`);
+  assert(interact.singleSelectedCount === 1, `[交互] 普通单击应为单选，实际选中 ${interact.singleSelectedCount} 项`);
+  assert(interact.selectedCount === 2, `[交互] Ctrl+单击多选应选中 2 项，实际 ${interact.selectedCount}`);
   assert(interact.summaryText.includes("已选 2 项") && interact.summaryText.includes("待统计"), `[交互] 选中目录+文件汇总应含待统计，实际: ${interact.summaryText}`);
   assert(interact.emptyTip.includes("没有匹配"), `[交互] 搜索无结果应显示空态提示，实际: ${interact.emptyTip}`);
   assert(interact.restoredCount >= 7, `[交互] 清空搜索后应恢复列表，实际 ${interact.restoredCount}`);

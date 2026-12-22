@@ -1,6 +1,7 @@
 import { computed, ref, type Ref } from "vue";
 import {
   filterAndSortEntries,
+  type FileKindFilter,
   type ShuttleFileLike,
   type SortDir,
   type SortField,
@@ -21,6 +22,7 @@ export function useShuttlePaneControls<T extends ShuttleFileLike>(options: {
   onSelectBlocked?: (item: T) => void;
 }) {
   const searchQuery = ref("");
+  const kindFilter = ref<FileKindFilter>("all");
   const sortField = ref<SortField>("name");
   const sortDir = ref<SortDir>("asc");
   const anchorKey = ref("");
@@ -30,8 +32,13 @@ export function useShuttlePaneControls<T extends ShuttleFileLike>(options: {
       options.items.value,
       searchQuery.value,
       sortField.value,
-      sortDir.value
+      sortDir.value,
+      kindFilter.value
     )
+  );
+
+  const hasActiveFilter = computed(
+    () => searchQuery.value.trim().length > 0 || kindFilter.value !== "all"
   );
 
   function toggleSort(field: SortField) {
@@ -57,7 +64,7 @@ export function useShuttlePaneControls<T extends ShuttleFileLike>(options: {
     else options.selectedKeys.value.add(key);
   }
 
-  function handleRowSelect(item: T, e?: MouseEvent) {
+  function handleRowSelect(item: T, e?: MouseEvent, forceToggle = false) {
     if (!isSelectable(item)) {
       options.onSelectBlocked?.(item);
       return;
@@ -68,6 +75,9 @@ export function useShuttlePaneControls<T extends ShuttleFileLike>(options: {
       const aIdx = list.findIndex((it) => options.keyOf(it) === anchorKey.value);
       const bIdx = list.findIndex((it) => options.keyOf(it) === key);
       if (aIdx >= 0 && bIdx >= 0) {
+        if (!(e.ctrlKey || e.metaKey)) {
+          options.selectedKeys.value.clear();
+        }
         const [start, end] = aIdx <= bIdx ? [aIdx, bIdx] : [bIdx, aIdx];
         for (let i = start; i <= end; i++) {
           if (!isSelectable(list[i])) continue;
@@ -76,7 +86,14 @@ export function useShuttlePaneControls<T extends ShuttleFileLike>(options: {
         return;
       }
     }
-    toggleItem(item);
+    // Windows 资源管理器交互：复选框或 Ctrl/Cmd+点击 切换多选；普通单击仅选中当前项
+    if (forceToggle || e?.ctrlKey || e?.metaKey) {
+      toggleItem(item);
+      anchorKey.value = key;
+      return;
+    }
+    options.selectedKeys.value.clear();
+    options.selectedKeys.value.add(key);
     anchorKey.value = key;
   }
 
@@ -84,6 +101,23 @@ export function useShuttlePaneControls<T extends ShuttleFileLike>(options: {
     for (const item of filteredItems.value) {
       if (!isSelectable(item)) continue;
       options.selectedKeys.value.add(options.keyOf(item));
+    }
+  }
+
+  function toggleSelectAllVisible() {
+    const selectable = filteredItems.value.filter(isSelectable);
+    if (selectable.length === 0) return;
+    const allSelected = selectable.every((it) =>
+      options.selectedKeys.value.has(options.keyOf(it))
+    );
+    if (allSelected) {
+      for (const it of selectable) {
+        options.selectedKeys.value.delete(options.keyOf(it));
+      }
+    } else {
+      for (const it of selectable) {
+        options.selectedKeys.value.add(options.keyOf(it));
+      }
     }
   }
 
@@ -101,23 +135,33 @@ export function useShuttlePaneControls<T extends ShuttleFileLike>(options: {
     anchorKey.value = "";
   }
 
+  function resetFilters() {
+    searchQuery.value = "";
+    kindFilter.value = "all";
+  }
+
   function resetView() {
     searchQuery.value = "";
+    kindFilter.value = "all";
     anchorKey.value = "";
   }
 
   return {
     searchQuery,
+    kindFilter,
     sortField,
     sortDir,
     anchorKey,
     filteredItems,
+    hasActiveFilter,
     toggleSort,
     toggleItem,
     handleRowSelect,
     selectAllVisible,
+    toggleSelectAllVisible,
     invertVisible,
     clearSelection,
+    resetFilters,
     resetView,
   };
 }

@@ -1094,6 +1094,7 @@
         <div v-if="currentTab === 'shuttle'" class="tab-page view-shuttle">
           <h2 class="view-heading-sr">双栏穿梭</h2>
           <FilePane
+            ref="localPaneRef"
             side="local"
             :focused="activeShuttlePane === 'local'"
             header-icon="ph-bold ph-hard-drive"
@@ -1116,6 +1117,7 @@
             :show-favorite-toggle="true"
             :format-volume-size="formatRemoteVolumeSize"
             :search-query="localPaneControls.searchQuery.value"
+            :kind-filter="localPaneControls.kindFilter.value"
             search-aria-label="搜索本机当前目录"
             sort-aria-label="本机列表排序"
             :sort-field="localPaneControls.sortField.value"
@@ -1130,6 +1132,7 @@
             :file-icon-of="getFileIcon"
             dir-checkbox-title="选择整个文件夹用于发送（发送前会预览确认）"
             :can-preview-file="canPreviewLocalEntry"
+            :can-transfer="!!store.selectedDevice && !isConcurrencyFull"
             :drop-armed-self="shuttleDropArmed('local')"
             :drop-armed-opposite="shuttleDropArmed('remote')"
             drop-banner-icon="ph-bold ph-download-simple"
@@ -1147,48 +1150,103 @@
             @pick-token="handlePickLocalToken"
             @pick-crumb="goLocalCrumb"
             @copy-path="copyText(localAddressDisplay)"
+            @copy-name="copyText($event)"
             @toggle-favorite="toggleLocalFavorite"
             @pick-bookmark="openLocalBookmark"
             @remove-favorite="shuttleBookmarks.removeFavorite($event)"
             @clear-recent="shuttleBookmarks.clearRecent()"
             @update:search-query="localPaneControls.searchQuery.value = $event"
+            @update:kind-filter="localPaneControls.kindFilter.value = $event"
+            @reset-filters="localPaneControls.resetFilters()"
             @toggle-sort="localPaneControls.toggleSort($event)"
             @pane-dragover="onShuttlePaneDragOver($event, 'local')"
             @pane-drop="onShuttlePaneDrop($event, 'local')"
-            @row-select="(item, ev) => { activeShuttlePane = 'local'; localPaneControls.handleRowSelect(item, ev); }"
+            @row-select="(item, ev, forceToggle) => { activeShuttlePane = 'local'; localPaneControls.handleRowSelect(item, ev, forceToggle); }"
             @open-dir="enterLocalDir"
             @preview-file="openLocalFilePreview"
+            @quick-transfer="shuttleSendSingle"
             @row-dragstart="(ev, item) => onShuttleRowDragStart(ev, 'local', item)"
             @row-dragend="onShuttleRowDragEnd"
             @load-more="loadMoreLocal"
             @select-all="localPaneControls.selectAllVisible()"
+            @toggle-select-all="localPaneControls.toggleSelectAllVisible()"
             @invert-selection="localPaneControls.invertVisible()"
             @clear-selection="localPaneControls.clearSelection()"
             @switch-inbox="handlePickLocalToken('')"
           />
 
-          <div class="shuttle-control-divider">
-            <button
-              class="shuttle-op-button send-op"
-              :disabled="selectedLocalNames.size === 0 || !store.selectedDevice || isConcurrencyFull"
-              @click="shuttleSend"
-              :title="'把选中的 ' + selectedLocalNames.size + ' 项发送到对方 · ' + sendDestLabel"
-            >
-              <i class="ph-bold ph-arrow-right"></i>
-              <span>发送{{ selectedLocalNames.size > 0 ? ` (${selectedLocalNames.size})` : '' }}</span>
-            </button>
-            <button
-              class="shuttle-op-button fetch-op"
-              :disabled="selectedRemoteNames.size === 0 || !store.selectedDevice || isConcurrencyFull"
-              @click="shuttleFetch()"
-              :title="'把选中的 ' + selectedRemoteNames.size + ' 项取回本机 · ' + fetchDestLabel"
-            >
-              <i class="ph-bold ph-arrow-left"></i>
-              <span>取回{{ selectedRemoteNames.size > 0 ? ` (${selectedRemoteNames.size})` : '' }}</span>
-            </button>
+          <div
+            class="shuttle-control-divider"
+            :class="{
+              'is-send-focus': selectedLocalNames.size > 0 && (activeShuttlePane === 'local' || selectedRemoteNames.size === 0),
+              'is-fetch-focus': selectedRemoteNames.size > 0 && (activeShuttlePane === 'remote' || selectedLocalNames.size === 0),
+            }"
+          >
+            <div class="shuttle-bridge-slot is-send-slot">
+              <button
+                type="button"
+                class="shuttle-op-button send-op"
+                :class="{
+                  'is-bridge-primary': selectedLocalNames.size > 0 && !!store.selectedDevice && !isConcurrencyFull && (activeShuttlePane === 'local' || selectedRemoteNames.size === 0),
+                  'is-bridge-secondary': selectedLocalNames.size > 0 && !!store.selectedDevice && !isConcurrencyFull && activeShuttlePane === 'remote' && selectedRemoteNames.size > 0,
+                }"
+                :disabled="selectedLocalNames.size === 0 || !store.selectedDevice || isConcurrencyFull"
+                @click="shuttleSend"
+                :title="'发送到 ' + (store.selectedDevice?.device_name || '对方') + ' (' + selectedLocalNames.size + ' 项) · ' + sendDestLabel"
+                :aria-label="'发送到 ' + (store.selectedDevice?.device_name || '对方') + '，共 ' + selectedLocalNames.size + ' 项'"
+              >
+                <span class="op-btn-top-row">
+                  <span class="op-btn-short-label">发送</span>
+                  <span v-if="selectedLocalNames.size > 0" class="op-btn-count-pill">{{ selectedLocalNames.size }}</span>
+                </span>
+                <svg class="shuttle-stream-arrow is-right" viewBox="0 0 88 14" fill="none" aria-hidden="true">
+                  <g class="shuttle-chevron-track">
+                    <path d="M-12 2.5L-7 7L-12 11.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+                    <path d="M4 2.5L9 7L4 11.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+                    <path d="M20 2.5L25 7L20 11.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+                    <path d="M36 2.5L41 7L36 11.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+                    <path d="M52 2.5L57 7L52 11.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+                    <path d="M68 2.5L73 7L68 11.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+                    <path d="M84 2.5L89 7L84 11.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+                  </g>
+                </svg>
+              </button>
+            </div>
+
+            <div class="shuttle-bridge-slot is-fetch-slot">
+              <button
+                type="button"
+                class="shuttle-op-button fetch-op"
+                :class="{
+                  'is-bridge-primary': selectedRemoteNames.size > 0 && !!store.selectedDevice && !isConcurrencyFull && (activeShuttlePane === 'remote' || selectedLocalNames.size === 0),
+                  'is-bridge-secondary': selectedRemoteNames.size > 0 && !!store.selectedDevice && !isConcurrencyFull && activeShuttlePane === 'local' && selectedLocalNames.size > 0,
+                }"
+                :disabled="selectedRemoteNames.size === 0 || !store.selectedDevice || isConcurrencyFull"
+                @click="shuttleFetch()"
+                :title="'取回到 ' + (localInfo.device_name || '本机') + ' (' + selectedRemoteNames.size + ' 项) · ' + fetchDestLabel"
+                :aria-label="'取回到 ' + (localInfo.device_name || '本机') + '，共 ' + selectedRemoteNames.size + ' 项'"
+              >
+                <span class="op-btn-top-row">
+                  <span v-if="selectedRemoteNames.size > 0" class="op-btn-count-pill">{{ selectedRemoteNames.size }}</span>
+                  <span class="op-btn-short-label">取回</span>
+                </span>
+                <svg class="shuttle-stream-arrow is-left" viewBox="0 0 88 14" fill="none" aria-hidden="true">
+                  <g class="shuttle-chevron-track">
+                    <path d="M9 2.5L4 7L9 11.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+                    <path d="M25 2.5L20 7L25 11.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+                    <path d="M41 2.5L36 7L41 11.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+                    <path d="M57 2.5L52 7L57 11.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+                    <path d="M73 2.5L68 7L73 11.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+                    <path d="M89 2.5L84 7L89 11.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+                    <path d="M105 2.5L100 7L105 11.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+                  </g>
+                </svg>
+              </button>
+            </div>
           </div>
 
           <FilePane
+            ref="remotePaneRef"
             side="remote"
             :focused="activeShuttlePane === 'remote'"
             :header-icon="getOsIcon(store.selectedDevice?.os_type || '')"
@@ -1211,6 +1269,7 @@
             :show-favorite-toggle="!!store.selectedDevice"
             :format-volume-size="formatRemoteVolumeSize"
             :search-query="remotePaneControls.searchQuery.value"
+            :kind-filter="remotePaneControls.kindFilter.value"
             search-aria-label="搜索对方当前目录"
             sort-aria-label="对方列表排序"
             :sort-field="remotePaneControls.sortField.value"
@@ -1226,6 +1285,7 @@
             :disable-dir-checkbox="!remoteSupportsFolderPull"
             :dir-checkbox-title="remoteSupportsFolderPull ? '选择整个文件夹用于取回（保留目录层级）' : '对方版本较旧，不支持整夹取回，请进入文件夹逐个选择'"
             :can-preview-file="() => false"
+            :can-transfer="!!store.selectedDevice && !isConcurrencyFull"
             :drop-armed-self="shuttleDropArmed('remote')"
             :drop-armed-opposite="shuttleDropArmed('local')"
             drop-banner-icon="ph-bold ph-upload-simple"
@@ -1243,20 +1303,25 @@
             @pick-token="handlePickRemoteToken"
             @pick-crumb="goRemoteCrumb"
             @copy-path="copyText(remoteAddressDisplay)"
+            @copy-name="copyText($event)"
             @toggle-favorite="toggleRemoteFavorite"
             @pick-bookmark="openRemoteBookmark"
             @remove-favorite="shuttleBookmarks.removeFavorite($event, store.selectedDeviceId)"
             @clear-recent="shuttleBookmarks.clearRecent(store.selectedDeviceId)"
             @update:search-query="remotePaneControls.searchQuery.value = $event"
+            @update:kind-filter="remotePaneControls.kindFilter.value = $event"
+            @reset-filters="remotePaneControls.resetFilters()"
             @toggle-sort="remotePaneControls.toggleSort($event)"
             @pane-dragover="onShuttlePaneDragOver($event, 'remote')"
             @pane-drop="onShuttlePaneDrop($event, 'remote')"
-            @row-select="(item, ev) => { activeShuttlePane = 'remote'; remotePaneControls.handleRowSelect(item, ev); }"
+            @row-select="(item, ev, forceToggle) => { activeShuttlePane = 'remote'; remotePaneControls.handleRowSelect(item, ev, forceToggle); }"
             @open-dir="enterRemoteDir"
+            @quick-transfer="shuttleFetchSingle"
             @row-dragstart="(ev, item) => onShuttleRowDragStart(ev, 'remote', item)"
             @row-dragend="onShuttleRowDragEnd"
             @load-more="loadMoreRemote"
             @select-all="remotePaneControls.selectAllVisible()"
+            @toggle-select-all="remotePaneControls.toggleSelectAllVisible()"
             @invert-selection="remotePaneControls.invertVisible()"
             @clear-selection="remotePaneControls.clearSelection()"
             @switch-inbox="handlePickRemoteToken('')"
@@ -2624,9 +2689,11 @@ import TransferSpeedDock from "./components/TransferSpeedDock.vue";
 import { useShuttlePaneControls, type PaneBookmarkEntry } from "./composables/useShuttleSelection";
 import { useShuttleBookmarks } from "./composables/useShuttleBookmarks";
 import { modalStack, vKeyActivate, vModalFocus } from "./directives/a11y";
+import { getFileIconClass } from "./utils/fileIcons";
 import {
   summarizeSelection,
   formatRemainingEta,
+  type ShuttleFileLike,
   type SortField,
   type DirStatCacheEntry,
 } from "./utils/shuttleList";
@@ -3843,6 +3910,12 @@ function handleDialogKeydown(e: KeyboardEvent) {
       tag === "TEXTAREA" ||
       tag === "SELECT" ||
       !!activeEl?.isContentEditable;
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "f") {
+      e.preventDefault();
+      const targetPane = activeShuttlePane.value === "local" ? localPaneRef.value : remotePaneRef.value;
+      targetPane?.focusSearch();
+      return;
+    }
     if (!isEditable) {
       const pane = activeShuttlePane.value;
       if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "a") {
@@ -6899,6 +6972,8 @@ const SORT_OPTIONS: Array<{ field: SortField; label: string }> = [
 ];
 
 const activeShuttlePane = ref<"local" | "remote">("local");
+const localPaneRef = ref<InstanceType<typeof FilePane> | null>(null);
+const remotePaneRef = ref<InstanceType<typeof FilePane> | null>(null);
 const localDirPreviewStats = ref<Map<string, DirStatCacheEntry>>(new Map());
 
 /** 对端是否支持整夹取回（0 = 未声明能力，交由服务端兜底；非 0 时检查 FOLDER_TRANSFER 位） */
@@ -7169,6 +7244,17 @@ async function shuttleSend() {
   const base = localBrowseBase();
   const paths = sourceKeys.map((rel) => joinLocalPath(base, rel));
   await sendPathsIntoRemote(paths, sourceKeys);
+}
+
+async function shuttleSendSingle(item: ShuttleFileLike) {
+  const key = localEntryKey(item);
+  const base = localBrowseBase();
+  await sendPathsIntoRemote([joinLocalPath(base, key)], [key]);
+}
+
+async function shuttleFetchSingle(item: ShuttleFileLike) {
+  const key = remoteEntryKey(item);
+  await shuttleFetch([key]);
 }
 
 function pullAcceptedText(
@@ -8311,14 +8397,7 @@ function getOsIcon(osType: string) {
 }
 
 function getFileIcon(name: string) {
-  const lower = (name || "").toLowerCase();
-  if (lower.endsWith(".pdf")) return "ph-fill ph-file-pdf file-glyph pdf";
-  if (lower.endsWith(".doc") || lower.endsWith(".docx")) return "ph-fill ph-file-doc file-glyph word";
-  if (lower.match(/\.(jpg|jpeg|png|webp|gif|bmp)$/)) return "ph-fill ph-file-image file-glyph img";
-  if (lower.match(/\.(mp4|mov|mkv|avi|webm)$/)) return "ph-fill ph-file-video file-glyph video";
-  if (lower.match(/\.(zip|tar|7z|rar|gz)$/)) return "ph-fill ph-file-archive file-glyph zip";
-  if (lower.match(/\.(mp3|wav|flac|m4a|aac)$/)) return "ph-fill ph-file-audio file-glyph audio";
-  return "ph-fill ph-file-text file-glyph";
+  return getFileIconClass(name);
 }
 </script>
 
@@ -10752,8 +10831,8 @@ function getFileIcon(name: string) {
 .tray-action-bottom { margin-top: 12px; }
 .execute-send-btn { width: 100%; height: 42px; justify-content: center; }
 
-/* 7. 双栏穿梭（紧凑边距与中间栏，把宽度优先还给文件名） */
-.view-shuttle { display: grid; grid-template-columns: minmax(0, 1fr) 60px minmax(0, 1fr); gap: 8px; height: 100%; min-width: 0; }
+/* 7. 双栏穿梭（收窄两侧栏，为长流光箭头让出独立桥区） */
+.view-shuttle { display: grid; grid-template-columns: minmax(0, 1fr) 108px minmax(0, 1fr); gap: 8px; height: 100%; min-width: 0; }
 .shuttle-side-pane {
   background: var(--bg-card);
   border: 1px solid var(--border-subtle);
@@ -11052,12 +11131,6 @@ function getFileIcon(name: string) {
 .shuttle-file-line.is-drop-armed {
   opacity: 0.55;
 }
-.shuttle-file-line[draggable="true"] {
-  cursor: grab;
-}
-.shuttle-file-line[draggable="true"]:active {
-  cursor: grabbing;
-}
 .shuttle-file-line {
   display: grid;
   /* 严格 4 列：勾选框 + 图标 + 中间省略文件名 + 尾部单元格（大小/目录操作）。
@@ -11070,7 +11143,7 @@ function getFileIcon(name: string) {
   padding: 0 8px;
   border-radius: var(--radius-md);
   font-size: var(--fs-body);
-  cursor: pointer;
+  cursor: default;
   transition: background 0.15s;
 }
 .shuttle-file-line:hover { background: var(--bg-hover-soft); }
@@ -11238,10 +11311,18 @@ function getFileIcon(name: string) {
 .file-glyph.dir { color: var(--warn-text); }
 .file-glyph.pdf { color: var(--danger-text); }
 .file-glyph.word { color: var(--info-text); }
+.file-glyph.sheet { color: var(--green-text); }
+.file-glyph.ppt { color: var(--warn-text); }
 .file-glyph.img { color: var(--green-text); }
+.file-glyph.design { color: var(--purple-text); }
 .file-glyph.video { color: var(--warn-text); }
 .file-glyph.zip { color: var(--purple-text); }
 .file-glyph.audio { color: var(--purple-text); }
+.file-glyph.app { color: var(--info-text); }
+.file-glyph.android { color: var(--green-text); }
+.file-glyph.code { color: var(--accent-text); }
+.file-glyph.data { color: var(--info-text); }
+.file-glyph.sec { color: var(--warn-text); }
 .file-label-col {
   display: flex;
   align-items: center;
@@ -11304,11 +11385,22 @@ function getFileIcon(name: string) {
   border-radius: var(--radius-md);
 }
 
-.shuttle-control-divider { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; }
-/* 拖拽提示：必须有。
- * HTML5 拖放没有"松手被拒绝"的反馈，而穿梭框的拖拽**平时完全不可见** ——
- * 用户不知道能拖，就永远只会用中间那两个按钮，于是新加的拖拽等于白做。
- * 一行字换一条可发现的交互路径。 */
+.shuttle-control-divider {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: center;
+  gap: 16px;
+  min-width: 0;
+  position: relative;
+}
+.shuttle-bridge-slot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  min-width: 0;
+}
 .shuttle-drag-hint {
   margin: 0;
   max-width: 15ch;
@@ -11322,44 +11414,177 @@ function getFileIcon(name: string) {
   font-weight: 600;
 }
 .shuttle-op-button {
+  position: relative;
+  overflow: hidden;
+  flex: 1 1 auto;
   width: 100%;
-  height: 52px;
-  border-radius: var(--radius-md);
+  height: 48px;
+  padding: 6px 10px;
+  border-radius: 14px;
   font-size: var(--fs-label);
   font-weight: 700;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 2px;
+  gap: 3px;
   cursor: pointer;
-  border: 0;
-  transition: filter 0.15s, background 0.15s;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-card);
+  color: var(--text-primary);
+  transition: filter 0.15s, border-color 0.18s ease, box-shadow 0.2s ease, background 0.18s ease;
 }
-.shuttle-op-button.send-op { background: var(--accent); color: var(--accent-contrast); }
-.shuttle-op-button.fetch-op { background: var(--bg-card); color: var(--text-primary); border: 1px solid var(--border-subtle); }
-/* 禁用态：**不要**用整块 opacity。
- *
- * 早先是 `opacity: 0.4` —— 它把文字、图标、底色**一起**压暗，
- * 白字压在 #20222b 上实测对比度约 3.2:1，低于 WCAG AA 的 4.5:1。
- * 而这两个按钮是穿梭页的核心操作，用户需要读得懂"现在是取回不可用"，
- * 而不是面对两团看不清的灰块。
- *
- * 正确做法：只降**背景**的强调度、保留文字的对比度，并明确光标。
- * 用户一眼就能看出"它在、但现在点不了"。 */
+.shuttle-op-button::before {
+  content: "";
+  position: absolute;
+  inset: -4px -20%;
+  pointer-events: none;
+  opacity: 0;
+  background: linear-gradient(
+    105deg,
+    transparent 0%,
+    transparent 34%,
+    var(--shuttle-beam-sheen) 50%,
+    transparent 66%,
+    transparent 100%
+  );
+  transform: translateX(-115%);
+}
+.op-btn-top-row {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  line-height: 1;
+}
+.op-btn-short-label {
+  font-size: var(--fs-label);
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+.op-btn-count-pill {
+  min-width: 18px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  font-size: var(--fs-caption);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-inset);
+  color: var(--text-primary);
+}
+.shuttle-op-button.is-bridge-primary .op-btn-count-pill {
+  background: var(--shuttle-beam-pill-bg);
+  color: var(--shuttle-beam-fg);
+}
+.shuttle-stream-arrow {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  height: 14px;
+  display: block;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(90deg, transparent 0%, black 18%, black 82%, transparent 100%);
+  mask-image: linear-gradient(90deg, transparent 0%, black 18%, black 82%, transparent 100%);
+}
+.shuttle-chevron-track {
+  opacity: 0.55;
+}
+
+/* 有文件且为主焦点方向：深翡翠渐变 + 斜向扫光 + 无缝平移 》》》 流光线头 */
+.shuttle-op-button.send-op.is-bridge-primary {
+  background: linear-gradient(90deg, var(--shuttle-beam-start) 0%, var(--shuttle-beam-mid) 48%, var(--shuttle-beam-end) 100%);
+  border-color: var(--shuttle-beam-border);
+  color: var(--shuttle-beam-fg);
+  box-shadow: 0 0 22px var(--shuttle-beam-glow), inset 0 1px 0 color-mix(in srgb, var(--shuttle-beam-fg) 25%, transparent);
+}
+.shuttle-op-button.fetch-op.is-bridge-primary {
+  background: linear-gradient(270deg, var(--shuttle-beam-start) 0%, var(--shuttle-beam-mid) 48%, var(--shuttle-beam-end) 100%);
+  border-color: var(--shuttle-beam-border);
+  color: var(--shuttle-beam-fg);
+  box-shadow: 0 0 22px var(--shuttle-beam-glow), inset 0 1px 0 color-mix(in srgb, var(--shuttle-beam-fg) 25%, transparent);
+}
+.shuttle-op-button.send-op.is-bridge-primary::before {
+  opacity: 1;
+  animation: shuttle-sheen-right 1.9s cubic-bezier(0.35, 0, 0.25, 1) infinite;
+}
+.shuttle-op-button.fetch-op.is-bridge-primary::before {
+  opacity: 1;
+  animation: shuttle-sheen-left 1.9s cubic-bezier(0.35, 0, 0.25, 1) infinite;
+}
+.shuttle-op-button.is-bridge-primary .shuttle-chevron-track {
+  opacity: 0.96;
+}
+.shuttle-op-button.send-op.is-bridge-primary .shuttle-chevron-track {
+  animation: shuttle-chevrons-right 0.95s linear infinite;
+}
+.shuttle-op-button.fetch-op.is-bridge-primary .shuttle-chevron-track {
+  animation: shuttle-chevrons-left 0.95s linear infinite;
+}
+
+@keyframes shuttle-sheen-right {
+  0% { transform: translateX(-120%); }
+  65%, 100% { transform: translateX(120%); }
+}
+@keyframes shuttle-sheen-left {
+  0% { transform: translateX(120%); }
+  65%, 100% { transform: translateX(-120%); }
+}
+@keyframes shuttle-chevrons-right {
+  from { transform: translateX(0px); }
+  to { transform: translateX(16px); }
+}
+@keyframes shuttle-chevrons-left {
+  from { transform: translateX(0px); }
+  to { transform: translateX(-16px); }
+}
+
+/* 另一侧同时有选中项但非当前焦点：柔光渐变提示，慢速流动仍可点击 */
+.shuttle-op-button.is-bridge-secondary {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-on-soft);
+  box-shadow: none;
+}
+.shuttle-op-button.is-bridge-secondary .op-btn-count-pill {
+  background: var(--accent);
+  color: var(--accent-contrast);
+}
+.shuttle-op-button.is-bridge-secondary .shuttle-chevron-track {
+  opacity: 0.78;
+}
+.shuttle-op-button.send-op.is-bridge-secondary .shuttle-chevron-track {
+  animation: shuttle-chevrons-right 1.6s linear infinite;
+}
+.shuttle-op-button.fetch-op.is-bridge-secondary .shuttle-chevron-track {
+  animation: shuttle-chevrons-left 1.6s linear infinite;
+}
+.shuttle-op-button.send-op.is-bridge-secondary::before {
+  opacity: 0.4;
+  animation: shuttle-sheen-right 2.8s cubic-bezier(0.35, 0, 0.25, 1) infinite;
+}
+.shuttle-op-button.fetch-op.is-bridge-secondary::before {
+  opacity: 0.4;
+  animation: shuttle-sheen-left 2.8s cubic-bezier(0.35, 0, 0.25, 1) infinite;
+}
+
+/* 禁用态：保留可读对比度并明确光标，不使用整块 opacity 压暗。 */
 .shuttle-op-button:disabled {
   cursor: not-allowed;
   opacity: 1;
-  filter: saturate(0.25);
-}
-.shuttle-op-button.send-op:disabled {
-  background: var(--bg-card);
-  color: var(--text-tertiary);
-  border: 1px solid var(--border-subtle);
-}
-.shuttle-op-button.fetch-op:disabled {
   background: var(--bg-inset);
   color: var(--text-tertiary);
+  border: 1px solid var(--border-subtle);
+  box-shadow: none;
+}
+.shuttle-op-button:disabled .shuttle-chevron-track {
+  opacity: 0.42;
 }
 .shuttle-op-button:not(:disabled):hover { filter: brightness(1.08); }
 
@@ -12951,11 +13176,16 @@ input:checked + .fluent-slider:before {
     padding: 10px 12px;
   }
   .view-shuttle {
-    grid-template-columns: minmax(0, 1fr) 54px minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr) 80px minmax(0, 1fr);
     gap: 6px;
   }
   .shuttle-op-button {
-    height: 46px;
+    width: 100%;
+    height: 44px;
+    padding: 5px 6px;
+    border-radius: 12px;
+  }
+  .op-btn-short-label {
     font-size: var(--fs-caption);
   }
   .drag-drop-card.is-compact {

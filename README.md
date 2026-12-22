@@ -14,7 +14,7 @@
 
 ![飞梭桌面端主界面（深色模式 · 实时传输）](docs/screenshots/desktop-send-dark.png)
 
-| 双栏文件穿梭（浏览对端目录、双向发送/取回） | 传输记录（发件/收件区分、链路速率与文件定位） |
+| 双栏文件穿梭（表头排序、分类筛选、搜索高亮、右键菜单与双向直发/取回） | 传输记录（发件/收件区分、链路速率与文件定位） |
 | :---: | :---: |
 | ![双栏文件穿梭](docs/screenshots/desktop-shuttle-dark.png) | ![传输记录](docs/screenshots/desktop-history-dark.png) |
 | **6 位配对码安全互信（一次性 PIN + Ed25519）** | **浅色日间主题（双套高对比度主题一键切换）** |
