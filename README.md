@@ -109,6 +109,8 @@
 想从源码构建、运行本地检查守卫或了解架构与发版镜像细节，请查阅：
 
 - [`docs/development.md`](docs/development.md)：交互原型（`index.html`）、工具链版本、Windows/Android 手动编译、本地检查清单与双源更新机制
+
+Windows 桌面端本地构建与发版使用同一条命令 `cargo tauri build`（绿色版加 `--no-bundle`），完整步骤见 [`docs/development.md`](docs/development.md) 的「手动编译」一节。
 - [`FRAMEWORK_DESIGN.md`](FRAMEWORK_DESIGN.md)：技术方案白皮书与「设计 vs 实际实现」对照表
 - [`DESIGN_TRUST_SHUTTLE.md`](DESIGN_TRUST_SHUTTLE.md)：互信模型与双栏文件穿梭设计文档
 - [`docs/ANDROID-SIGNING.md`](docs/ANDROID-SIGNING.md)：Android 正式包签名说明
