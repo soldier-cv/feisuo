@@ -238,7 +238,7 @@ const tooltip = computed(() => formatFileTooltip(props.item));
 .name-match-mark {
   background: var(--accent-soft);
   color: var(--accent-on-soft);
-  border-radius: 2px;
+  border-radius: var(--radius-sm);
   padding: 0 1px;
 }
 
