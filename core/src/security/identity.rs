@@ -1,5 +1,4 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use rand::rngs::OsRng;
 use std::path::PathBuf;
 use crate::config::AppConfig;
 use crate::error::{FeisuoError, Result};
@@ -57,8 +56,13 @@ impl DeviceIdentity {
 
     /// 原子地生成并落盘新的设备私钥 (先写临时文件再 rename, 避免写一半被杀导致身份彻底损坏)
     fn generate_and_persist(key_path: &PathBuf) -> Result<SigningKey> {
-        let mut csprng = OsRng;
-        let key = SigningKey::generate(&mut csprng);
+        // rand 0.10 SysRng is incompatible with ed25519-dalek 2.x CryptoRngCore.
+        // Fill 32 bytes via getrandom, then construct SigningKey.
+        let mut key_bytes = [0u8; 32];
+        getrandom::fill(&mut key_bytes).map_err(|e| {
+            FeisuoError::Io(std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
+        })?;
+        let key = SigningKey::from_bytes(&key_bytes);
 
         // 必须建 **key_path 自己的父目录**, 不能建 `AppConfig::get_app_dir()`。
         // 旧实现建的是全局默认目录, 而写的是调用方传进来的路径 —— 两者可以

@@ -1118,9 +1118,9 @@ impl TrustStore {
     }
 
     pub fn generate_pair_pin(&self) -> (String, i64) {
-        use rand::Rng;
-        let mut rng = rand::thread_rng();
-        let num: u32 = rng.gen_range(100_000..999_999);
+        use rand::RngExt;
+        let mut rng = rand::rng();
+        let num: u32 = rng.random_range(100_000..999_999);
         let pin = format!("{:06}", num);
         // 有效期由 [`PAIR_PIN_TTL_SECS`] 统一给出：桌面端与安卓端的倒计时
         // 都读同一个常量，界面上写的秒数必须等于服务端真正接受的窗口。
