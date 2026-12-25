@@ -310,15 +310,15 @@ impl ApprovalManager {
 
 /// 生成 6 位数字的「本次匹配码」。
 ///
-/// 用 `rand::thread_rng` 而不是 `SystemTime` 之类的：这是**凭据**，
+/// 用 `rand::rng` 而不是 `SystemTime` 之类的：这是**凭据**，
 /// 可预测的码等于没有码（有人能算出"下一位是什么"就能填对）。
 ///
 /// 6 位 = 100 万种组合。配合"每次审批换码 + 3 次上限 + 60 秒审批超时"，
 /// 穷举需要 100 万次签名握手，实际不可行；而位数再多用户在电话里
 /// 念错的比例明显上升（这是可用性与强度的真实取舍点）。
 fn generate_grant_challenge() -> String {
-    use rand::Rng;
-    let n: u32 = rand::thread_rng().gen_range(0..1_000_000);
+    use rand::RngExt;
+    let n: u32 = rand::rng().random_range(0..1_000_000);
     format!("{:06}", n)
 }
 
