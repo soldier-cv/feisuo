@@ -51,7 +51,7 @@ jobs:
           version: 9.15.0
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           # 必须与 ci.yml 一致 —— 否则"CI 绿的版本"和"发版构建的版本"
           # 可能是两个不同的产物，而没人会发现。
