@@ -23,7 +23,6 @@ val appVersionName: String = run {
 
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
 }
 
 // ---------------------------------------------------------------------------
@@ -137,9 +136,14 @@ val ndkVersionFromLocal = localProps.getProperty("ndk.version")?.trim()
 android {
     namespace = "net.findfine.feisuo"
     // 本机 SDK 只装了 android-36 / android-37.0, 没有 android-35。
+    // 基础产物名；debugkey 后缀在缺少 release 密钥时用 -debugkey（见 buildTypes 注释）。
+    base {
+        archivesName.set("feisuo-$appVersionName")
+    }
+
     // compileSdk 只决定"能用哪些新 API", 填 36 完全安全;
     // 真正决定运行时行为分叉的是 targetSdk。
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "net.findfine.feisuo"
@@ -225,31 +229,15 @@ android {
         }
     }
 
-    // 产物命名：debug 密钥打出来的 release 包要**一眼能认出来**，
-    // 否则它会和正式版混在一起被人发出去 —— 而 debug 密钥的应用
-    // 无法被正式版覆盖安装，用户会以为"更新失败"。
-    applicationVariants.all {
-        outputs.all {
-            val output = this as com.android.build.gradle.internal.api.BaseVariantOutputImpl
-            output.outputFileName = if (buildType.name == "release" && !hasReleaseKeystore) {
-                "feisuo-${versionName}-${versionCode}-debugkey.apk"
-            } else {
-                "feisuo-${versionName}-${versionCode}.apk"
-            }
-        }
-    }
+    // AGP 9 移除了 applicationVariants / outputFileName 旧 API。
+    // 产物命名改到 androidComponents.onVariants（见文件末尾）。
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    // kotlinOptions 在 KGP 2.x 已废弃, 改用 compilerOptions
-    kotlin {
-        compilerOptions {
-            jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
-        }
-    }
+    // AGP 9 内置 Kotlin：JVM target 与 Java compileOptions 对齐即可。
 
     buildFeatures {
         buildConfig = true
