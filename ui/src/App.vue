@@ -11420,7 +11420,7 @@ function getFileIcon(name: string) {
   width: 100%;
   height: 48px;
   padding: 6px 10px;
-  border-radius: 14px;
+  border-radius: var(--radius-lg);
   font-size: var(--fs-label);
   font-weight: 700;
   display: flex;
@@ -11452,7 +11452,7 @@ function getFileIcon(name: string) {
 }
 .op-btn-top-row {
   position: relative;
-  z-index: 1;
+  z-index: var(--z-local);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -11485,7 +11485,7 @@ function getFileIcon(name: string) {
 }
 .shuttle-stream-arrow {
   position: relative;
-  z-index: 1;
+  z-index: var(--z-local);
   width: 100%;
   height: 14px;
   display: block;
@@ -11584,7 +11584,7 @@ function getFileIcon(name: string) {
   box-shadow: none;
 }
 .shuttle-op-button:disabled .shuttle-chevron-track {
-  opacity: 0.42;
+  opacity: 0.55;
 }
 .shuttle-op-button:not(:disabled):hover { filter: brightness(1.08); }
 
@@ -13183,7 +13183,7 @@ input:checked + .fluent-slider:before {
     width: 100%;
     height: 44px;
     padding: 5px 6px;
-    border-radius: 12px;
+    border-radius: var(--radius-md);
   }
   .op-btn-short-label {
     font-size: var(--fs-caption);

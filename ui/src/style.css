@@ -131,6 +131,7 @@
   --scrollbar-thumb-hover: rgba(237, 242, 239, 0.34);
 
   /* ---- 层级刻度 (z-index) ---- */
+  --z-local: 1;
   --z-drop-focus: 10;
   --z-titlebar: 100;
   --z-titlebar-caption: 200;
@@ -253,6 +254,7 @@
   --scrollbar-thumb: rgba(23, 29, 26, 0.22);
   --scrollbar-thumb-hover: rgba(23, 29, 26, 0.38);
 
+  --z-local: 1;
   --z-drop-focus: 10;
   --z-titlebar: 100;
   --z-titlebar-caption: 200;
