@@ -23,7 +23,6 @@ val appVersionName: String = run {
 
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
 }
 
 // ---------------------------------------------------------------------------
@@ -139,7 +138,7 @@ android {
     // 本机 SDK 只装了 android-36 / android-37.0, 没有 android-35。
     // compileSdk 只决定"能用哪些新 API", 填 36 完全安全;
     // 真正决定运行时行为分叉的是 targetSdk。
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "net.findfine.feisuo"
