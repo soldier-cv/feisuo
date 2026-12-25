@@ -28,7 +28,7 @@ jobs:
       PYTHONIOENCODING: "utf-8"
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -45,7 +45,7 @@ jobs:
           prefix-key: ci
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           # ⚠️ 必须锁**具体版本**，不能写 `version: 9`。
           #
@@ -60,7 +60,7 @@ jobs:
           version: 9.15.0
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           # ⚠️ Node 20 已被 GitHub Actions 弃用（runner 会打 deprecation 警告，
           # 之后直接不再提供）；这里改用当前 **Active LTS = Node 26.14.0**。
@@ -306,7 +306,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -321,13 +321,13 @@ jobs:
           prefix-key: android
 
       - name: Setup Java 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
 
       # NDK 由 sdkmanager 装，版本写死在这里。
       # 为什么写死而不是"用最新的"：`.so` 与 NDK 版本绑定，而 CI 要的是
