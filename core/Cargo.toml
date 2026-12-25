@@ -35,7 +35,7 @@ uuid = { version = "1.11", features = ["v4", "serde"] }
 # set_nodelay, 设不了 SO_SNDBUF/SO_RCVBUF —— 而高 RTT 链路上
 # 缓冲区不足正是"带宽够但速度上不去"的主因（见 transport/sockopt.rs）。
 socket2 = { version = "0.6", features = ["all"] }
-if-addrs = "0.15.0"
+if-addrs = "0.16.0"
 
 # 可浏览卷枚举（§7.2 / §7.4）。
 # GetLogicalDrives / GetDriveTypeW / GetVolumeInformationW / GetDiskFreeSpaceExW
