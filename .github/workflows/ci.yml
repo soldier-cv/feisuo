@@ -45,7 +45,7 @@ jobs:
           prefix-key: ci
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           # ⚠️ 必须锁**具体版本**，不能写 `version: 9`。
           #
