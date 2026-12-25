@@ -37,7 +37,7 @@ jobs:
           prefix-key: release
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           # ⚠️ 必须与 ci.yml 锁**同一个具体版本**。
           #
