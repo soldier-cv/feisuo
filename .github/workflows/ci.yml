@@ -60,7 +60,7 @@ jobs:
           version: 9.15.0
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           # ⚠️ Node 20 已被 GitHub Actions 弃用（runner 会打 deprecation 警告，
           # 之后直接不再提供）；这里改用当前 **Active LTS = Node 26.14.0**。
