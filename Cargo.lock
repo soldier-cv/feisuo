@@ -1215,6 +1215,7 @@ dependencies = [
  "chrono",
  "dirs 6.0.0",
  "ed25519-dalek",
+ "getrandom 0.4.3",
  "hex",
  "if-addrs",
  "jni",
