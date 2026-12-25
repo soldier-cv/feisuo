@@ -327,7 +327,7 @@ jobs:
           java-version: '21'
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
 
       # NDK 由 sdkmanager 装，版本写死在这里。
       # 为什么写死而不是"用最新的"：`.so` 与 NDK 版本绑定，而 CI 要的是
