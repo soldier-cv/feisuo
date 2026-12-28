@@ -251,6 +251,6 @@ android {
 
 dependencies {
     // 仅用平台 API, 不引入第三方运行时依赖 —— 守护服务必须尽量轻量
-    implementation("androidx.core:core-ktx:1.16.0")
+    implementation("androidx.core:core-ktx:1.20.0")
     implementation("androidx.appcompat:appcompat:1.8.0")
 }
