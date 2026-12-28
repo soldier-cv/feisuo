@@ -280,7 +280,7 @@ jobs:
       # 无论红绿都留一份完整输出，本地拉不下来日志时至少有产物可查。
       - name: Upload test output
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: test-suite-log
           path: test-suite.log
@@ -451,7 +451,7 @@ jobs:
           if ($apk.Length -lt 1MB) { throw "APK 只有 $([math]::Round($apk.Length/1KB,1)) KB，原生库很可能没打进去" }
 
       - name: Upload APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: feisuo-android-debug-apk
           path: mobile/android/app/build/outputs/apk/debug/*.apk
