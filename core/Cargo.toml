@@ -61,7 +61,7 @@ windows = { version = "0.62", features = [
 # 仅 Android 端 JNI 使用。`jni` crate 在加载时需要 dlopen libjvm,
 # 桌面上链接它会失败, 所以必须按 target 限定。
 [target.'cfg(target_os = "android")'.dependencies]
-jni = "0.21"
+jni = "0.22"
 
 # 仅用于 tests/ 下的协议集成验证, 不进产物
 [dev-dependencies]
