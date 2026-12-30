@@ -21,7 +21,7 @@ blake3 = "1.5"
 ed25519-dalek = { version = "3.0", features = ["rand_core"] }
 rand = "0.10"
 getrandom = "0.4"
-rusqlite = { version = "0.33", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 thiserror = "2.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
